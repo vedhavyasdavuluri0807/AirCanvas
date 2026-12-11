@@ -1,9 +1,10 @@
-"""Asynchronous camera capture and hand-inference pipeline for AirCanvas."""
+"""Asynchronous camera capture and ordered hand-inference pipeline for AirCanvas."""
 
 from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -32,7 +33,7 @@ class QueuedFrame:
 
 @dataclass(frozen=True)
 class InferenceSnapshot:
-    """Latest completed hand-tracking result produced by InferenceWorker."""
+    """Completed hand-tracking result produced by InferenceWorker."""
 
     frame_id: int
     capture_timestamp: float
@@ -41,10 +42,12 @@ class InferenceSnapshot:
     detections: tuple[HandDetection, ...]
     preprocessed_bypassed: bool
     mean_luma: float
+    blur_score: float = 0.0
+    motion_blurred: bool = False
 
 
 class LatestFrameSlot:
-    """Thread-safe 1-slot bounded buffer that drops outdated frames without busy-waiting."""
+    """Thread-safe 1-slot bounded input buffer that drops unconsumed frames without busy-waiting."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -92,7 +95,13 @@ class LatestFrameSlot:
 
 
 class AsyncVisionPipeline:
-    """Separates camera capture and hand-landmark inference onto background threads."""
+    """Separates camera capture and hand-landmark inference onto background threads.
+
+    Input capture frames pass through a 1-slot latest-frame buffer so inference
+    never falls behind. Completed valid inference snapshots are buffered in a
+    small bounded chronological queue (`maxlen=8`) so intermediate fingertip
+    points during rapid motion are processed once each in strict time order.
+    """
 
     def __init__(
         self,
@@ -100,6 +109,7 @@ class AsyncVisionPipeline:
         tracker: HandTracker,
         preprocessor: AdaptivePreprocessor | None = None,
         stale_timeout_seconds: float = 0.25,
+        completed_queue_size: int = 8,
     ) -> None:
         self.camera = camera
         self.tracker = tracker
@@ -117,6 +127,9 @@ class AsyncVisionPipeline:
 
         self._result_lock = threading.Lock()
         self._latest_snapshot: InferenceSnapshot | None = None
+        self._completed_queue: deque[InferenceSnapshot] = deque(maxlen=max(2, completed_queue_size))
+        self._queue_overflow_drops = 0
+        self._last_enqueued_frame_id = 0
 
         self._camera_fps = FPSCounter()
         self._inference_fps = FPSCounter()
@@ -136,8 +149,8 @@ class AsyncVisionPipeline:
 
     @property
     def dropped_frames(self) -> int:
-        """Number of outdated frames dropped before inference."""
-        return self._inference_slot.dropped_count
+        """Number of unconsumed camera frames dropped before inference."""
+        return self._inference_slot.dropped_count + self._queue_overflow_drops
 
     @property
     def is_running(self) -> bool:
@@ -157,6 +170,11 @@ class AsyncVisionPipeline:
         self._camera_eof = False
         self._camera_fps.reset()
         self._inference_fps.reset()
+        with self._result_lock:
+            self._completed_queue.clear()
+            self._latest_snapshot = None
+            self._last_enqueued_frame_id = 0
+            self._queue_overflow_drops = 0
 
         self._camera_thread = threading.Thread(
             target=self._camera_loop,
@@ -183,7 +201,6 @@ class AsyncVisionPipeline:
             now = time.monotonic()
             self._camera_fps.tick()
 
-            # Publish newest display frame (keeps rendering natural & decoupled).
             with self._display_cond:
                 self._display_seq += 1
                 self._latest_display_frame = QueuedFrame(
@@ -193,7 +210,6 @@ class AsyncVisionPipeline:
                 )
                 self._display_cond.notify_all()
 
-            # Push a frame copy/ref to the 1-slot inference buffer (drops older unread).
             self._inference_slot.put(frame, timestamp=now)
 
     def _inference_loop(self) -> None:
@@ -208,7 +224,6 @@ class AsyncVisionPipeline:
             detections = self.tracker.process(prep.frame_bgr, timestamp_ms=ts_ms)
             t1 = time.perf_counter()
 
-            # Map normalized coordinates to original display frame dimensions cleanly.
             src_h, src_w = queued.frame_bgr.shape[:2]
             mapped_detections: list[HandDetection] = []
             for det in detections:
@@ -227,6 +242,8 @@ class AsyncVisionPipeline:
                         pixel_landmarks=px_landmarks,
                         index_tip=px_landmarks[8],
                         finger_states=det.finger_states,
+                        hand_size=det.hand_size,
+                        geometry_consistent=det.geometry_consistent,
                     )
                 )
 
@@ -239,8 +256,17 @@ class AsyncVisionPipeline:
                 detections=tuple(mapped_detections),
                 preprocessed_bypassed=prep.bypassed,
                 mean_luma=prep.mean_luma,
+                blur_score=prep.blur_score,
+                motion_blurred=prep.motion_blurred,
             )
             with self._result_lock:
+                # Enforce strict chronological frame ordering.
+                if snapshot.frame_id <= self._last_enqueued_frame_id:
+                    continue
+                self._last_enqueued_frame_id = snapshot.frame_id
+                if len(self._completed_queue) == self._completed_queue.maxlen:
+                    self._queue_overflow_drops += 1
+                self._completed_queue.append(snapshot)
                 self._latest_snapshot = snapshot
 
     def wait_for_display_frame(
@@ -248,14 +274,14 @@ class AsyncVisionPipeline:
         last_seen_id: int = 0,
         timeout: float = 0.05,
     ) -> tuple[QueuedFrame | None, bool]:
-        """Wait for a newer camera frame than `last_seen_id` without busy-waiting.
-
-        Returns `(frame_or_none, camera_eof)`.
-        """
+        """Wait for a newer camera frame than `last_seen_id` without busy-waiting."""
         with self._display_cond:
             deadline = time.monotonic() + timeout
             while (
-                (self._latest_display_frame is None or self._latest_display_frame.frame_id <= last_seen_id)
+                (
+                    self._latest_display_frame is None
+                    or self._latest_display_frame.frame_id <= last_seen_id
+                )
                 and not self._camera_eof
                 and not self._stop_event.is_set()
             ):
@@ -266,8 +292,40 @@ class AsyncVisionPipeline:
 
             return self._latest_display_frame, self._camera_eof
 
-    def get_latest_inference(self, now: float | None = None) -> tuple[InferenceSnapshot | None, bool]:
-        """Return `(snapshot, is_stale)` using monotonic time to guard against stale gestures."""
+    def pop_completed_snapshots(
+        self,
+        now: float | None = None,
+    ) -> tuple[list[InferenceSnapshot], InferenceSnapshot | None, int, bool]:
+        """Drain newly completed snapshots in chronological order.
+
+        Returns `(fresh_snapshots, latest_snapshot, stale_count, is_latest_stale)`.
+        Each completed inference result is returned at most once.
+        """
+        ts = time.monotonic() if now is None else now
+        with self._result_lock:
+            queued = list(self._completed_queue)
+            self._completed_queue.clear()
+            latest = self._latest_snapshot
+
+        fresh: list[InferenceSnapshot] = []
+        stale_count = 0
+        for snap in queued:
+            if (ts - snap.completed_timestamp) > self.stale_timeout_seconds:
+                stale_count += 1
+            else:
+                fresh.append(snap)
+
+        is_latest_stale = (
+            latest is not None
+            and (ts - latest.completed_timestamp) > self.stale_timeout_seconds
+        )
+        return fresh, latest, stale_count, is_latest_stale
+
+    def get_latest_inference(
+        self,
+        now: float | None = None,
+    ) -> tuple[InferenceSnapshot | None, bool]:
+        """Return `(latest_snapshot, is_stale)` without draining the queue."""
         ts = time.monotonic() if now is None else now
         with self._result_lock:
             snap = self._latest_snapshot

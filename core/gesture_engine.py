@@ -65,7 +65,7 @@ def classify_hand_pose(finger_states: FingerStates | None) -> Gesture:
 
 
 class GestureEngine:
-    """Debounces hand gestures with hysteresis, stroke safety, and 3s palm clear."""
+    """Debounces hand gestures with hysteresis, blur grace, and 3s palm clear."""
 
     def __init__(
         self,
@@ -73,6 +73,7 @@ class GestureEngine:
         clear_hold_seconds: float = 3.0,
         post_select_extra_frames: int = 2,
         clear_grace_frames: int = 2,
+        draw_idle_grace_frames: int = 1,
         time_provider: Callable[[], float] | None = None,
     ) -> None:
         if debounce_frames < 1:
@@ -84,6 +85,7 @@ class GestureEngine:
         self.clear_hold_seconds = clear_hold_seconds
         self.post_select_extra_frames = max(0, post_select_extra_frames)
         self.clear_grace_frames = max(1, clear_grace_frames)
+        self.draw_idle_grace_frames = max(0, draw_idle_grace_frames)
         self._time_provider = time_provider or time.monotonic
 
         self._active_gesture: Gesture = Gesture.NONE
@@ -91,6 +93,7 @@ class GestureEngine:
         self._candidate_count: int = 0
         self._was_drawing: bool = False
         self._post_select_guard: bool = False
+        self._draw_idle_miss_frames: int = 0
 
         self._clear_hold_start: float | None = None
         self._clear_triggered_this_hold: bool = False
@@ -108,6 +111,7 @@ class GestureEngine:
         self._candidate_count = 0
         self._was_drawing = False
         self._post_select_guard = False
+        self._draw_idle_miss_frames = 0
         self._clear_hold_start = None
         self._clear_triggered_this_hold = False
         self._clear_miss_frames = 0
@@ -117,7 +121,7 @@ class GestureEngine:
         finger_states: FingerStates | None,
         timestamp: float | None = None,
     ) -> GestureState:
-        """Advance gesture state by one frame and compute stroke & clear signals."""
+        """Advance gesture state by one frame using real timestamps."""
         now = self._time_provider() if timestamp is None else timestamp
         raw_gesture = classify_hand_pose(finger_states)
 
@@ -127,6 +131,7 @@ class GestureEngine:
             self._candidate_count = 0
             self._active_gesture = Gesture.NONE
             self._post_select_guard = False
+            self._draw_idle_miss_frames = 0
             self._clear_hold_start = None
             self._clear_triggered_this_hold = False
             self._clear_miss_frames = 0
@@ -161,10 +166,21 @@ class GestureEngine:
                 self._post_select_guard = False
             self._active_gesture = raw_gesture
 
-        # Prevent drawing the moment raw pose stops pointing (avoids gesture-switch tails).
-        is_drawing = (
-            self._active_gesture == Gesture.DRAW and raw_gesture == Gesture.DRAW
-        )
+        # Stop immediately on SELECT, PAUSE, or CLEAR_HOLD; tolerate brief 1-frame IDLE blur.
+        if self._active_gesture == Gesture.DRAW and raw_gesture == Gesture.DRAW:
+            self._draw_idle_miss_frames = 0
+            is_drawing = True
+        elif (
+            self._active_gesture == Gesture.DRAW
+            and raw_gesture == Gesture.IDLE
+            and self._was_drawing
+            and self._draw_idle_miss_frames < self.draw_idle_grace_frames
+        ):
+            self._draw_idle_miss_frames += 1
+            is_drawing = True
+        else:
+            self._draw_idle_miss_frames = 0
+            is_drawing = False
 
         if is_drawing and not self._was_drawing:
             stroke_action = "start"
@@ -176,7 +192,7 @@ class GestureEngine:
             stroke_action = "none"
         self._was_drawing = is_drawing
 
-        # Open palm 3-second hold timer with short 1-frame flicker tolerance.
+        # Open palm 3-second hold timer with short flicker tolerance.
         clear_progress = 0.0
         should_clear = False
         if self._active_gesture == Gesture.CLEAR_HOLD:

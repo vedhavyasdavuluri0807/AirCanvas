@@ -105,6 +105,6 @@ def test_benchmark_runner_and_exports(tmp_path):
     json_file = export_report_json(report, tmp_path / "bench.json")
     csv_file = export_report_csv(report, tmp_path / "bench.csv")
     parsed = json.loads(json_file.read_text(encoding="utf-8"))
-    assert parsed["app_version"] == "0.1.2"
+    assert parsed["app_version"] == "0.1.3"
     assert parsed["preset"] == "performance"
     assert csv_file.is_file()

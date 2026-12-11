@@ -10,7 +10,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import cv2
 import numpy as np
@@ -25,9 +25,20 @@ from core.presets import AutoPresetController, QualityPreset
 from core.smoothing import OneEuroFilter2D, map_normalized_to_canvas
 
 APP_NAME = "AirCanvas"
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.1.3"
 APP_TAGLINE = "Draw beyond the screen."
 WINDOW_TITLE = f"{APP_NAME} v{APP_VERSION} - {APP_TAGLINE}"
+
+
+@dataclass
+class DebugCounters:
+    """Diagnostic counters for fast-motion tracking investigation."""
+
+    rejected_landmarks: int = 0
+    tracking_loss_events: int = 0
+    stale_results: int = 0
+    skipped_drawing_samples: int = 0
+    processed_inferences: int = 0
 
 
 @dataclass(frozen=True)
@@ -89,7 +100,7 @@ class ToolbarUI:
             ("save", "SAVE", 62),
         ]
         for action, label, btn_w in tool_buttons:
-            if x + btn_w > width - 110:
+            if x + btn_w > width - 140:
                 break
             self.buttons.append(
                 ToolbarButton(
@@ -160,12 +171,13 @@ class ToolbarUI:
         self,
         frame: np.ndarray,
         engine: DrawingEngine,
-        fps: float,
+        render_fps: float,
+        inf_fps: float,
         cursor_pos: tuple[int, int] | None,
         gesture_state: GestureState,
         minimal: bool = False,
     ) -> None:
-        """Draw the top toolbar, FPS readout, and active tool highlights onto frame."""
+        """Draw the top toolbar, render/inference FPS readouts, and tool highlights."""
         h, w = frame.shape[:2]
         self.ensure_width(w, engine)
 
@@ -213,15 +225,26 @@ class ToolbarUI:
                     cv2.LINE_AA,
                 )
 
-        fps_text = f"FPS: {fps:4.1f}"
+        # Explicitly report both rendering and inference FPS so rendering never masks slow tracking.
         cv2.putText(
             frame,
-            fps_text,
-            (max(w - 102, 10), 43),
+            f"REN: {render_fps:4.1f}",
+            (max(w - 118, 10), 30),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
+            0.48,
             (130, 240, 170),
-            2,
+            1,
+            cv2.LINE_AA,
+        )
+        inf_color = (130, 240, 170) if inf_fps >= 22.0 else (80, 195, 255)
+        cv2.putText(
+            frame,
+            f"TRK: {inf_fps:4.1f}",
+            (max(w - 118, 10), 54),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            inf_color,
+            1,
             cv2.LINE_AA,
         )
 
@@ -335,23 +358,27 @@ def _draw_debug_overlay(
     preset_label: str,
     cam_fps: float,
     inf_fps: float,
+    render_fps: float,
     inf_ms: float,
     render_ms: float,
     dropped_frames: int,
     prep_status: str,
     luma: float,
+    blur_score: float,
     speed_px_s: float,
+    counters: DebugCounters,
 ) -> None:
     """Render compact technical telemetry overlay when debug mode is enabled."""
     lines = [
         f"Preset: {preset_label}",
-        f"Cam FPS: {cam_fps:4.1f} | Inf FPS: {inf_fps:4.1f}",
-        f"Inf: {inf_ms:4.1f}ms | Render: {render_ms:4.1f}ms",
-        f"Dropped: {dropped_frames} | Speed: {speed_px_s:5.0f}px/s",
-        f"Preproc: {prep_status} (Y={luma:4.0f})",
+        f"Cam:{cam_fps:4.1f} Inf:{inf_fps:4.1f} Ren:{render_fps:4.1f}",
+        f"Inf:{inf_ms:4.1f}ms Ren:{render_ms:4.1f}ms Drop:{dropped_frames}",
+        f"Pre:{prep_status} Y={luma:3.0f} Blur={blur_score:4.0f}",
+        f"Speed:{speed_px_s:5.0f}px/s Inf#:{counters.processed_inferences}",
+        f"Rej:{counters.rejected_landmarks} Loss:{counters.tracking_loss_events} Stale:{counters.stale_results} Skip:{counters.skipped_drawing_samples}",
     ]
     x1, y1 = 12, ToolbarUI.HEIGHT + 12
-    box_w, box_h = 278, 18 * len(lines) + 14
+    box_w, box_h = 330, 18 * len(lines) + 14
     cv2.rectangle(frame, (x1, y1), (x1 + box_w, y1 + box_h), (18, 20, 28), -1)
     cv2.rectangle(frame, (x1, y1), (x1 + box_w, y1 + box_h), (75, 195, 255), 1)
     for idx, line in enumerate(lines):
@@ -360,7 +387,7 @@ def _draw_debug_overlay(
             line,
             (x1 + 10, y1 + 20 + idx * 18),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
+            0.42,
             (215, 232, 245),
             1,
             cv2.LINE_AA,
@@ -392,14 +419,14 @@ def _draw_cursor(
 
 
 class AirCanvasApp:
-    """Coordinates webcam capture, async hand tracking, gestures, smoothing, and canvas."""
+    """Coordinates webcam capture, ordered async hand tracking, smoothing, and canvas."""
 
     def __init__(
         self,
         camera_index: int = 0,
         width: int = 1280,
         height: int = 720,
-        target_fps: int = 30,
+        target_fps: int = 60,
         model_path: str | Path = "models/hand_landmarker.task",
         export_dir: str | Path = "exports",
         preset: QualityPreset | str = QualityPreset.AUTO,
@@ -415,6 +442,7 @@ class AirCanvasApp:
             height=height,
             target_fps=target_fps,
             mirror=True,
+            prefer_low_exposure=cfg.prefer_low_exposure,
         )
         self.tracker = HandTracker(
             model_path=model_path,
@@ -433,14 +461,24 @@ class AirCanvasApp:
         self.smoother = OneEuroFilter2D(
             min_cutoff=cfg.smoothing_min_cutoff,
             beta=cfg.smoothing_beta,
-            d_cutoff=1.0,
+            d_cutoff=cfg.smoothing_d_cutoff,
+            max_diag_speeds_per_sec=cfg.max_diag_speeds_per_sec,
         )
-        self.gesture_engine = GestureEngine(debounce_frames=3, clear_hold_seconds=3.0)
-        self.drawing_engine = DrawingEngine(width=width, height=height)
+        self.gesture_engine = GestureEngine(
+            debounce_frames=cfg.debounce_frames,
+            clear_hold_seconds=3.0,
+            draw_idle_grace_frames=cfg.draw_idle_grace_frames,
+        )
+        self.drawing_engine = DrawingEngine(
+            width=width,
+            height=height,
+            curve_interpolation=cfg.curve_interpolation,
+        )
         self.toolbar = ToolbarUI(width=width, engine=self.drawing_engine)
         self.export_dir = Path(export_dir)
         self.async_mode = async_mode
         self.debug_mode = debug
+        self.debug_counters = DebugCounters()
 
         self.show_landmarks = True
         self._toast_text = ""
@@ -453,13 +491,32 @@ class AirCanvasApp:
         self._last_dropped = 0
         self._last_prep_status = "RAW"
         self._last_luma = 0.0
-        self._last_processed_inf_id = -1
+        self._last_blur = 0.0
+        self._last_cursor_pos: tuple[int, int] | None = None
+        self._last_gesture_state = GestureState(
+            raw_gesture=Gesture.NONE,
+            active_gesture=Gesture.NONE,
+            is_drawing=False,
+            stroke_action="none",
+            clear_progress=0.0,
+            should_clear=False,
+            display_label=Gesture.NONE.value,
+        )
+        self._had_hand = False
 
     def _apply_active_preset(self) -> None:
         cfg = self.preset_controller.active_config
         self.preprocessor.enabled = cfg.adaptive_preprocessing
         self.preprocessor.set_target_size(cfg.inference_width, cfg.inference_height)
-        self.smoother.configure(cfg.smoothing_min_cutoff, cfg.smoothing_beta)
+        self.smoother.configure(
+            cfg.smoothing_min_cutoff,
+            cfg.smoothing_beta,
+            d_cutoff=cfg.smoothing_d_cutoff,
+        )
+        self.smoother.max_diag_speeds_per_sec = cfg.max_diag_speeds_per_sec
+        self.gesture_engine.debounce_frames = cfg.debounce_frames
+        self.gesture_engine.draw_idle_grace_frames = cfg.draw_idle_grace_frames
+        self.drawing_engine.curve_interpolation = cfg.curve_interpolation
 
     def _set_toast(self, message: str, duration: float = 2.0) -> None:
         self._toast_text = message
@@ -473,17 +530,98 @@ class AirCanvasApp:
         self._set_toast(f"Saved: {path.as_posix()}", duration=2.5)
         return path
 
-    def _render_from_detections(
+    def _consume_inference_sample(
+        self,
+        detections: Sequence[HandDetection],
+        timestamp: float,
+        canvas_w: int,
+        canvas_h: int,
+    ) -> tuple[HandDetection | None, tuple[int, int] | None, GestureState]:
+        """Process one genuine chronological inference sample through smoothing, gestures, and drawing."""
+        self.debug_counters.processed_inferences += 1
+        primary = self.tracker.select_primary_hand(detections, min_confidence=0.0)
+
+        if primary is None:
+            if self._had_hand:
+                self.debug_counters.tracking_loss_events += 1
+                self._had_hand = False
+            self.smoother.reset()
+            gesture_state = self.gesture_engine.update(None, timestamp=timestamp)
+            self.drawing_engine.end_stroke()
+            self._last_cursor_pos = None
+            self._last_gesture_state = gesture_state
+            return None, None, gesture_state
+
+        self._had_hand = True
+        raw_x, raw_y = map_normalized_to_canvas(
+            primary.landmarks[8].x,
+            primary.landmarks[8].y,
+            canvas_w,
+            canvas_h,
+        )
+        prev_rejected = self.smoother.rejected_jumps
+        sx, sy = self.smoother.update(
+            raw_x,
+            raw_y,
+            timestamp=timestamp,
+            canvas_width=canvas_w,
+            canvas_height=canvas_h,
+            hand_size_norm=primary.hand_size,
+            landmark_consistent=primary.geometry_consistent,
+        )
+        sample_rejected = self.smoother.rejected_jumps > prev_rejected
+        if sample_rejected:
+            self.debug_counters.rejected_landmarks += 1
+
+        cursor_pos = (
+            int(min(max(round(sx), 0), canvas_w - 1)),
+            int(min(max(round(sy), 0), canvas_h - 1)),
+        )
+        gesture_state = self.gesture_engine.update(primary.finger_states, timestamp=timestamp)
+
+        in_toolbar = cursor_pos[1] <= ToolbarUI.HEIGHT
+        if gesture_state.should_clear:
+            if self.drawing_engine.clear():
+                self._set_toast("Canvas cleared (Z to undo)")
+        elif gesture_state.active_gesture == Gesture.SELECT:
+            self.drawing_engine.end_stroke()
+            feedback = self.toolbar.hit_test(
+                cursor_pos[0], cursor_pos[1], self.drawing_engine, now=timestamp
+            )
+            if feedback == "SAVE_REQUEST":
+                self._save_artwork()
+            elif feedback:
+                self._set_toast(feedback, duration=1.5)
+        elif gesture_state.is_drawing:
+            if sample_rejected:
+                self.debug_counters.skipped_drawing_samples += 1
+            elif in_toolbar:
+                self.debug_counters.skipped_drawing_samples += 1
+                self.drawing_engine.end_stroke()
+            elif gesture_state.stroke_action == "start":
+                self.drawing_engine.start_stroke(cursor_pos[0], cursor_pos[1])
+            else:
+                self.drawing_engine.continue_stroke(cursor_pos[0], cursor_pos[1])
+        else:
+            self.drawing_engine.end_stroke()
+
+        self._last_cursor_pos = cursor_pos
+        self._last_gesture_state = gesture_state
+        return primary, cursor_pos, gesture_state
+
+    def _render_composite(
         self,
         frame_bgr: np.ndarray,
-        detections: tuple[HandDetection, ...] | list[HandDetection],
-        is_new_inference: bool,
-        is_stale: bool,
-        fps_display: float,
+        detections: Sequence[HandDetection],
+        primary: HandDetection | None,
+        cursor_pos: tuple[int, int] | None,
+        gesture_state: GestureState,
+        tracking_status: str,
+        render_fps: float,
         cam_fps: float,
         inf_fps: float,
     ) -> np.ndarray:
-        """Apply smoothing, gesture state, drawing layer, and HUD overlays."""
+        """Composite drawing layer and HUD onto natural camera frame."""
         t_render_start = time.perf_counter()
         h, w = frame_bgr.shape[:2]
         if w != self.drawing_engine.width or h != self.drawing_engine.height:
@@ -492,74 +630,9 @@ class AirCanvasApp:
             self._display_buf = np.empty((h, w, 3), dtype=np.uint8)
 
         cfg = self.preset_controller.active_config
-        primary = (
-            None
-            if is_stale
-            else self.tracker.select_primary_hand(
-                detections,
-                min_confidence=0.0,
-            )
-        )
-
-        cursor_pos: tuple[int, int] | None = None
-        handedness: str | None = None
-        confidence: float | None = None
-        tracking_status = "STALE" if is_stale else ("TRACKING" if primary is not None else "NO HAND")
-
-        if primary is not None:
-            handedness = primary.handedness
-            confidence = primary.confidence
-            raw_x, raw_y = map_normalized_to_canvas(
-                primary.landmarks[8].x,
-                primary.landmarks[8].y,
-                w,
-                h,
-            )
-            sx, sy = self.smoother.update(raw_x, raw_y)
-            cursor_pos = (
-                int(min(max(round(sx), 0), w - 1)),
-                int(min(max(round(sy), 0), h - 1)),
-            )
-            if is_new_inference:
-                gesture_state = self.gesture_engine.update(primary.finger_states)
-            else:
-                gesture_state = GestureState(
-                    raw_gesture=self.gesture_engine.active_gesture,
-                    active_gesture=self.gesture_engine.active_gesture,
-                    is_drawing=(self.gesture_engine.active_gesture == Gesture.DRAW),
-                    stroke_action="none",
-                    clear_progress=0.0,
-                    should_clear=False,
-                    display_label=self.gesture_engine.active_gesture.value,
-                )
-        else:
-            self.smoother.reset()
-            gesture_state = self.gesture_engine.update(None)
-
-        in_toolbar = cursor_pos is not None and cursor_pos[1] <= ToolbarUI.HEIGHT
-
-        if gesture_state.should_clear:
-            if self.drawing_engine.clear():
-                self._set_toast("Canvas cleared (Z to undo)")
-        elif is_new_inference and gesture_state.active_gesture == Gesture.SELECT and cursor_pos is not None:
-            self.drawing_engine.end_stroke()
-            feedback = self.toolbar.hit_test(cursor_pos[0], cursor_pos[1], self.drawing_engine)
-            if feedback == "SAVE_REQUEST":
-                self._save_artwork()
-            elif feedback:
-                self._set_toast(feedback, duration=1.5)
-        elif is_new_inference and gesture_state.is_drawing and cursor_pos is not None and not in_toolbar:
-            if gesture_state.stroke_action == "start":
-                self.drawing_engine.start_stroke(cursor_pos[0], cursor_pos[1])
-            else:
-                self.drawing_engine.continue_stroke(cursor_pos[0], cursor_pos[1])
-        elif is_new_inference or is_stale or primary is None:
-            self.drawing_engine.end_stroke()
-
-        # Fast cached dirty-ROI compositing into preallocated display buffer.
         composited = self.drawing_engine.composite_onto(frame_bgr, dst=self._display_buf)
 
-        if self.show_landmarks and not is_stale:
+        if self.show_landmarks and tracking_status != "STALE":
             for det in detections:
                 self.tracker.draw_landmarks(
                     composited,
@@ -573,12 +646,15 @@ class AirCanvasApp:
         self.toolbar.render(
             composited,
             self.drawing_engine,
-            fps_display,
-            cursor_pos,
-            gesture_state,
+            render_fps=render_fps,
+            inf_fps=inf_fps,
+            cursor_pos=cursor_pos,
+            gesture_state=gesture_state,
             minimal=cfg.minimal_overlays,
         )
 
+        handedness = primary.handedness if primary is not None else None
+        confidence = primary.confidence if primary is not None else None
         active_toast = self._toast_text if time.monotonic() < self._toast_until else ""
         _draw_status_hud(
             composited,
@@ -604,74 +680,114 @@ class AirCanvasApp:
                 preset_label=preset_label,
                 cam_fps=cam_fps,
                 inf_fps=inf_fps,
+                render_fps=render_fps,
                 inf_ms=self._last_inf_ms,
                 render_ms=self._last_render_ms,
                 dropped_frames=self._last_dropped,
                 prep_status=self._last_prep_status,
                 luma=self._last_luma,
+                blur_score=self._last_blur,
                 speed_px_s=self.smoother.last_speed,
+                counters=self.debug_counters,
             )
 
-        self.preset_controller.observe(fps_display, self._last_inf_ms + self._last_render_ms)
+        self.preset_controller.observe(render_fps, self._last_inf_ms + self._last_render_ms)
         self._apply_active_preset()
         return composited
 
     def process_frame(self, frame_bgr: np.ndarray, timestamp_ms: int | None = None) -> np.ndarray:
         """Synchronous single-frame processing entrypoint (used in sync mode & tests)."""
+        h, w = frame_bgr.shape[:2]
+        now_s = (timestamp_ms / 1000.0) if timestamp_ms is not None else time.monotonic()
         t0 = time.perf_counter()
         prep = self.preprocessor.process(frame_bgr)
         detections = self.tracker.process(prep.frame_bgr, timestamp_ms=timestamp_ms)
         self._last_inf_ms = (time.perf_counter() - t0) * 1000.0
-        self._last_prep_status = "RAW" if prep.bypassed else "ENHANCED"
+        self._last_prep_status = "RAW" if prep.bypassed else "ENH"
         self._last_luma = prep.mean_luma
+        self._last_blur = prep.blur_score
+        self.camera.update_lighting_exposure(prep.mean_luma)
 
-        fps = self._render_fps_counter.tick()
-        return self._render_from_detections(
+        primary, cursor_pos, gesture_state = self._consume_inference_sample(
+            detections=detections,
+            timestamp=now_s,
+            canvas_w=w,
+            canvas_h=h,
+        )
+        render_fps = self._render_fps_counter.tick()
+        inf_fps = self.camera.fps if self.camera.fps > 0.0 else render_fps
+        status = "TRACKING" if primary is not None else "NO HAND"
+
+        return self._render_composite(
             frame_bgr=frame_bgr,
             detections=detections,
-            is_new_inference=True,
-            is_stale=False,
-            fps_display=self.camera.fps if self.camera.fps > 0.0 else fps,
+            primary=primary,
+            cursor_pos=cursor_pos,
+            gesture_state=gesture_state,
+            tracking_status=status,
+            render_fps=render_fps,
             cam_fps=self.camera.fps,
-            inf_fps=fps,
+            inf_fps=inf_fps,
         )
 
     def _process_async_tick(
         self,
         frame_bgr: np.ndarray,
-        snapshot: InferenceSnapshot | None,
-        is_stale: bool,
+        fresh_snapshots: list[InferenceSnapshot],
+        latest_snapshot: InferenceSnapshot | None,
+        stale_count: int,
+        is_latest_stale: bool,
         cam_fps: float,
         inf_fps: float,
         dropped_frames: int,
     ) -> np.ndarray:
+        h, w = frame_bgr.shape[:2]
         render_fps = self._render_fps_counter.tick()
         self._last_dropped = dropped_frames
+        self.debug_counters.stale_results += stale_count
 
-        if snapshot is None:
-            return self._render_from_detections(
-                frame_bgr=frame_bgr,
-                detections=(),
-                is_new_inference=False,
-                is_stale=False,
-                fps_display=render_fps,
-                cam_fps=cam_fps,
-                inf_fps=inf_fps,
-            )
+        primary: HandDetection | None = None
+        detections: tuple[HandDetection, ...] = ()
 
-        is_new = snapshot.frame_id != self._last_processed_inf_id
-        if is_new:
-            self._last_processed_inf_id = snapshot.frame_id
-        self._last_inf_ms = snapshot.inference_ms
-        self._last_prep_status = "RAW" if snapshot.preprocessed_bypassed else "ENHANCED"
-        self._last_luma = snapshot.mean_luma
+        if fresh_snapshots:
+            for snap in fresh_snapshots:
+                self._last_inf_ms = snap.inference_ms
+                self._last_prep_status = "RAW" if snap.preprocessed_bypassed else "ENH"
+                self._last_luma = snap.mean_luma
+                self._last_blur = snap.blur_score
+                self.camera.update_lighting_exposure(snap.mean_luma)
+                primary, _, _ = self._consume_inference_sample(
+                    detections=snap.detections,
+                    timestamp=snap.capture_timestamp,
+                    canvas_w=w,
+                    canvas_h=h,
+                )
+                detections = snap.detections
+            tracking_status = "TRACKING" if primary is not None else "NO HAND"
+        elif is_latest_stale:
+            if self._had_hand:
+                self.debug_counters.tracking_loss_events += 1
+                self._had_hand = False
+            self.smoother.reset()
+            self._last_gesture_state = self.gesture_engine.update(None)
+            self.drawing_engine.end_stroke()
+            self._last_cursor_pos = None
+            tracking_status = "STALE"
+        elif latest_snapshot is not None:
+            detections = latest_snapshot.detections
+            primary = self.tracker.select_primary_hand(detections, min_confidence=0.0)
+            tracking_status = "TRACKING" if primary is not None else "NO HAND"
+        else:
+            tracking_status = "NO HAND"
 
-        return self._render_from_detections(
+        return self._render_composite(
             frame_bgr=frame_bgr,
-            detections=snapshot.detections,
-            is_new_inference=is_new,
-            is_stale=is_stale,
-            fps_display=render_fps,
+            detections=detections,
+            primary=primary,
+            cursor_pos=self._last_cursor_pos,
+            gesture_state=self._last_gesture_state,
+            tracking_status=tracking_status,
+            render_fps=render_fps,
             cam_fps=cam_fps,
             inf_fps=inf_fps,
         )
@@ -679,6 +795,7 @@ class AirCanvasApp:
     def _cycle_preset(self) -> None:
         order = (
             QualityPreset.AUTO,
+            QualityPreset.FAST_MOTION,
             QualityPreset.PERFORMANCE,
             QualityPreset.BALANCED,
             QualityPreset.PRECISION,
@@ -778,11 +895,13 @@ class AirCanvasApp:
                         continue
                     last_seen_id = queued.frame_id
 
-                    snapshot, is_stale = pipeline.get_latest_inference()
+                    fresh, latest, stale_cnt, is_latest_stale = pipeline.pop_completed_snapshots()
                     rendered = self._process_async_tick(
                         frame_bgr=queued.frame_bgr,
-                        snapshot=snapshot,
-                        is_stale=is_stale,
+                        fresh_snapshots=fresh,
+                        latest_snapshot=latest,
+                        stale_count=stale_cnt,
+                        is_latest_stale=is_latest_stale,
                         cam_fps=pipeline.camera_fps,
                         inf_fps=pipeline.inference_fps,
                         dropped_frames=pipeline.dropped_frames,
@@ -839,7 +958,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--camera", type=int, default=0, help="Webcam device index (default: 0)")
     parser.add_argument("--width", type=int, default=1280, help="Target capture width (default: 1280)")
     parser.add_argument("--height", type=int, default=720, help="Target capture height (default: 720)")
-    parser.add_argument("--fps", type=int, default=30, help="Target capture FPS (default: 30)")
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=60,
+        help="Preferred capture FPS; automatically falls back to 30 if unsupported (default: 60)",
+    )
     parser.add_argument(
         "--preset",
         choices=[p.value for p in QualityPreset],

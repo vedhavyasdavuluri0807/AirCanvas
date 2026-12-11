@@ -2,11 +2,19 @@
 
 **Draw beyond the screen.**
 
-AirCanvas (`v0.1.2`) is an open-source, fully offline desktop application that lets you draw in the air using real-time hand gestures and a standard webcam—with zero cloud APIs, zero telemetry, and CPU-only inference.
+AirCanvas (`v0.1.3`) is an open-source, fully offline desktop application that lets you draw in the air using real-time hand gestures and a standard webcam—with zero cloud APIs, zero telemetry, and CPU-only inference.
 
 ---
 
-## What's New in v0.1.2 (Vision & Performance Update)
+## What's New in v0.1.3 (Fast Motion Tracking Update)
+
+- **Adaptive Motion Validation (`OneEuroFilter2D`):** Replaces fixed `220 px` jump caps with velocity, elapsed-time, hand-size, canvas-resolution, movement-direction, and landmark-geometry validation—eliminating dropped valid fast swipes while still rejecting isolated single-frame spikes.
+- **Chronological Async Inference Queue (`AsyncVisionPipeline`):** Drains completed valid inference snapshots in strict capture order using real monotonic timestamps, ensuring intermediate fingertip coordinates are processed once each without feeding duplicate points to the smoother.
+- **Continuous Fast-Curve Strokes (`DrawingEngine`):** Zero-lag Hermite curve subdivision smooths fast arcs/circles while keeping sharp zigzag corners crisp and never bridging tracking-loss gaps.
+- **Tuned MediaPipe Tracking & Motion Blur Handling:** Tuned confidence thresholds (`0.50 / 0.45 / 0.35`, and `0.42 / 0.38 / 0.28` in `fast_motion`), removed edge-smearing low-light Gaussian blur, added Laplacian blur telemetry, and added 60 → 30 FPS automatic camera negotiation.
+- **New `fast_motion` Preset & Separate `REN` / `TRK` FPS HUD:** Added `--preset fast_motion` (plus `P` key cycling) and debug counters (`Rej`, `Loss`, `Stale`, `Skip`, `Inf#`).
+
+## Highlights from v0.1.2 (Preserved)
 
 - **Fast Dirty-Region Compositing (`DrawingEngine`):** Cached premultiplied color and inverse-alpha buffers with OpenCV SIMD blending cut 100%-coverage 1280×720 canvas compositing from **164.35 ms** down to **~1.1–1.6 ms** while preserving anti-aliased strokes and transparency.
 - **Compressed Tile Undo/Redo:** Stores zlib-compressed dirty bounding-box patches instead of full-frame 3.7 MB snapshots.
@@ -91,11 +99,11 @@ python3 main.py
 Optional flags:
 
 ```text
---preset {performance,balanced,precision,auto}   Vision quality preset (default: auto)
---debug                                          Show live technical debug HUD
---sync                                           Run capture/inference synchronously
---camera 0                                       Webcam device index
---width 1280 --height 720 --fps 30               Capture dimensions and target FPS
+--preset {performance,balanced,precision,fast_motion,auto}   Vision quality preset (default: auto)
+--debug                                                      Show live technical debug HUD & counters
+--sync                                                       Run capture/inference synchronously
+--camera 0                                                   Webcam device index
+--width 1280 --height 720 --fps 60                           Capture dimensions and preferred FPS (auto-falls back to 30)
 ```
 
 ---
@@ -111,7 +119,7 @@ Optional flags:
 | `E` | Toggle Eraser |
 | `+` / `-` (or `]` / `[`) | Increase / decrease brush or eraser size |
 | `1` – `8` | Quick-select palette color |
-| `P` | Cycle vision quality preset (`AUTO` / `PERFORMANCE` / `BALANCED` / `PRECISION`) |
+| `P` | Cycle vision quality preset (`AUTO` / `FAST_MOTION` / `PERFORMANCE` / `BALANCED` / `PRECISION`) |
 | `D` | Toggle technical debug HUD |
 | `L` | Toggle hand landmark overlay |
 | `Q` / `Esc` | Quit |
@@ -125,6 +133,7 @@ Optional flags:
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run reproducible offline benchmark (exports JSON + CSV to benchmarks/)
+.\.venv\Scripts\python.exe benchmark.py --preset fast_motion --frames 60
 .\.venv\Scripts\python.exe benchmark.py --preset balanced --frames 60
 .\.venv\Scripts\python.exe benchmark.py --preset performance --frames 60
 

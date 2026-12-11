@@ -14,7 +14,6 @@ import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
-# Canonical 21-landmark MediaPipe hand topology connections
 PALM_CONNECTIONS: tuple[tuple[int, int], ...] = (
     (0, 1), (0, 5), (0, 17), (5, 9), (9, 13), (13, 17),
 )
@@ -94,7 +93,7 @@ class FingerStates:
 
 @dataclass(frozen=True)
 class HandDetection:
-    """Detected hand landmarks, genuine model confidence, and derived finger states."""
+    """Detected hand landmarks, genuine model confidence, palm scale, and finger states."""
 
     handedness: str
     confidence: float
@@ -102,6 +101,8 @@ class HandDetection:
     pixel_landmarks: tuple[tuple[int, int], ...]
     index_tip: tuple[int, int]
     finger_states: FingerStates
+    hand_size: float = 0.18
+    geometry_consistent: bool = True
 
 
 def _dist2d(a: Landmark, b: Landmark) -> float:
@@ -117,6 +118,23 @@ def _segment_cos(a: Landmark, b: Landmark, c: Landmark) -> float:
     if n1 < 1e-6 or n2 < 1e-6:
         return 0.0
     return (v1x * v2x + v1y * v2y) / (n1 * n2)
+
+
+def compute_hand_size_and_consistency(landmarks: Sequence[Landmark]) -> tuple[float, bool]:
+    """Compute normalized palm scale and verify anatomical landmark consistency."""
+    if len(landmarks) < 21:
+        return 0.0, False
+    palm_scale = max(
+        _dist2d(landmarks[WRIST], landmarks[MIDDLE_MCP]),
+        _dist2d(landmarks[INDEX_MCP], landmarks[PINKY_MCP]),
+    )
+    if not (0.015 <= palm_scale <= 0.85):
+        return palm_scale, False
+
+    index_span = _dist2d(landmarks[INDEX_MCP], landmarks[INDEX_TIP])
+    ratio = index_span / max(palm_scale, 1e-5)
+    consistent = 0.20 <= ratio <= 2.60
+    return palm_scale, consistent
 
 
 def _is_finger_extended(
@@ -141,17 +159,17 @@ def _is_finger_extended(
     dist_pip_mcp = _dist2d(pip, mcp)
 
     radial_extended = (
-        dist_tip_wrist > dist_pip_wrist * 1.10
-        and dist_tip_wrist > dist_dip_wrist * 1.01
-        and dist_tip_mcp > dist_pip_mcp * 1.18
-        and (dist_tip_mcp / palm_scale) > 0.35
+        dist_tip_wrist > dist_pip_wrist * 1.07
+        and dist_tip_wrist > dist_dip_wrist * 1.005
+        and dist_tip_mcp > dist_pip_mcp * 1.12
+        and (dist_tip_mcp / palm_scale) > 0.32
     )
     if not radial_extended:
         return False
 
     cos_proximal = _segment_cos(mcp, pip, tip)
     cos_distal = _segment_cos(pip, dip, tip)
-    return cos_proximal > 0.32 and cos_distal > 0.25
+    return cos_proximal > 0.22 and cos_distal > 0.15
 
 
 def _is_thumb_extended(landmarks: Sequence[Landmark], palm_scale: float) -> bool:
@@ -185,15 +203,11 @@ def detect_finger_states(
     landmarks: Sequence[Landmark],
     handedness: str = "Right",
 ) -> FingerStates:
-    """Classify all five fingers as extended (True) or folded (False).
-
-    Uses palm-normalized distances and joint angles that behave symmetrically
-    across left and right hands and across camera orientations.
-    """
+    """Classify all five fingers as extended (True) or folded (False)."""
     if len(landmarks) < 21:
         raise ValueError(f"Expected 21 hand landmarks, got {len(landmarks)}.")
 
-    _ = handedness  # Symmetric palm-relative geometry handles Left and Right identically.
+    _ = handedness
     palm_scale = max(
         _dist2d(landmarks[WRIST], landmarks[MIDDLE_MCP]),
         _dist2d(landmarks[INDEX_MCP], landmarks[PINKY_MCP]),
@@ -230,9 +244,9 @@ class HandTracker:
         self,
         model_path: str | Path = "models/hand_landmarker.task",
         num_hands: int = 1,
-        min_detection_confidence: float = 0.60,
-        min_presence_confidence: float = 0.60,
-        min_tracking_confidence: float = 0.55,
+        min_detection_confidence: float = 0.50,
+        min_presence_confidence: float = 0.45,
+        min_tracking_confidence: float = 0.35,
         mirrored_input: bool = True,
         running_mode: str = "VIDEO",
     ) -> None:
@@ -320,6 +334,7 @@ class HandTracker:
                 for lm in landmarks
             )
             finger_states = detect_finger_states(landmarks, handedness=handedness)
+            hand_size, consistent = compute_hand_size_and_consistency(landmarks)
             detections.append(
                 HandDetection(
                     handedness=handedness,
@@ -328,6 +343,8 @@ class HandTracker:
                     pixel_landmarks=pixel_landmarks,
                     index_tip=pixel_landmarks[INDEX_TIP],
                     finger_states=finger_states,
+                    hand_size=hand_size,
+                    geometry_consistent=consistent,
                 )
             )
 

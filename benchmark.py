@@ -13,7 +13,7 @@ from core.presets import QualityPreset
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="aircanvas-benchmark",
-        description="Automated offline benchmark suite for AirCanvas v0.1.2",
+        description="Automated offline benchmark suite for AirCanvas v0.1.3",
     )
     parser.add_argument(
         "--preset",
@@ -21,6 +21,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             QualityPreset.PERFORMANCE.value,
             QualityPreset.BALANCED.value,
             QualityPreset.PRECISION.value,
+            QualityPreset.FAST_MOTION.value,
         ],
         default=QualityPreset.BALANCED.value,
         help="Vision preset to benchmark (default: balanced)",

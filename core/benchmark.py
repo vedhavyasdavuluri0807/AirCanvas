@@ -453,7 +453,7 @@ def run_benchmark(
 
     return BenchmarkReport(
         timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        app_version="0.1.2",
+        app_version="0.1.3",
         preset=cfg.tier.value,
         resolution=f"{width}x{height}",
         source_mode=source_mode,

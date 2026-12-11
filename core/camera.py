@@ -1,4 +1,4 @@
-"""Cross-platform webcam capture and FPS tracking utilities for AirCanvas."""
+"""Cross-platform webcam capture, 60 FPS fallback negotiation, and FPS tracking."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ def default_camera_backend() -> int | None:
     if sys.platform == "darwin":
         return getattr(cv2, "CAP_AVFOUNDATION", None)
     if sys.platform.startswith("win"):
-        # Default MSMF handles MJPG USB cameras cleanly; DSHOW is used as fallback.
         return None
     if sys.platform.startswith("linux"):
         return getattr(cv2, "CAP_V4L2", None)
@@ -58,26 +57,30 @@ class FPSCounter:
 
 
 class WebcamCapture:
-    """Manages local OpenCV webcam capture with cross-platform backend selection."""
+    """Manages local OpenCV webcam capture with 60->30 FPS fallback and exposure hint."""
 
     def __init__(
         self,
         device_index: int = 0,
         width: int = 1280,
         height: int = 720,
-        target_fps: int = 30,
+        target_fps: int = 60,
         mirror: bool = True,
         backend: int | None = None,
+        prefer_low_exposure: bool = False,
     ) -> None:
         self.device_index = device_index
         self.requested_width = width
         self.requested_height = height
         self.target_fps = target_fps
+        self.negotiated_fps: float = float(target_fps)
         self.mirror = mirror
         self.backend = backend
+        self.prefer_low_exposure = prefer_low_exposure
 
         self._cap: cv2.VideoCapture | None = None
         self._fps_counter = FPSCounter()
+        self._short_exposure_applied = False
 
     def _open_capture(self, backend: int | None) -> cv2.VideoCapture:
         if backend is not None:
@@ -85,7 +88,7 @@ class WebcamCapture:
         return cv2.VideoCapture(self.device_index)
 
     def open(self) -> bool:
-        """Open the webcam device using native backend and apply capture properties."""
+        """Open the webcam device using native backend, preferring 60 FPS with 30 FPS fallback."""
         if self.is_opened():
             return True
 
@@ -94,7 +97,6 @@ class WebcamCapture:
         )
         cap = self._open_capture(preferred_backend)
 
-        # Fallback on Windows to DirectShow if default backend failed.
         if not cap.isOpened() and self.backend is None and sys.platform.startswith("win"):
             cap.release()
             dshow = getattr(cv2, "CAP_DSHOW", None)
@@ -105,7 +107,7 @@ class WebcamCapture:
             cap.release()
             return False
 
-        # Avoid Windows-specific MJPG/buffer tweaks on macOS AVFoundation.
+        # Windows/Linux MJPG negotiation unlocks 30-60 FPS USB bandwidth; skip on macOS.
         if sys.platform != "darwin":
             cap.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG")))
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
@@ -114,9 +116,41 @@ class WebcamCapture:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.requested_height))
         cap.set(cv2.CAP_PROP_FPS, float(self.target_fps))
 
+        reported_fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if self.target_fps >= 60 and reported_fps < 45.0:
+            # Hardware does not advertise 60 FPS: cleanly fall back to 30 FPS.
+            cap.set(cv2.CAP_PROP_FPS, 30.0)
+            reported_fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+
+        self.negotiated_fps = reported_fps if reported_fps > 0.0 else 30.0
+
+        # Optional fast-shutter hint on Windows when bright lighting permits.
+        if self.prefer_low_exposure and sys.platform.startswith("win"):
+            self._apply_exposure_hint(cap, short=True)
+
         self._cap = cap
         self._fps_counter.reset()
         return True
+
+    def _apply_exposure_hint(self, cap: cv2.VideoCapture, short: bool) -> None:
+        try:
+            if short:
+                cur_exp = float(cap.get(cv2.CAP_PROP_EXPOSURE))
+                if cur_exp >= -6.0 and cur_exp < 0.0:
+                    cap.set(cv2.CAP_PROP_EXPOSURE, -7.0)
+                    self._short_exposure_applied = True
+            elif self._short_exposure_applied:
+                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+                self._short_exposure_applied = False
+        except Exception:
+            pass
+
+    def update_lighting_exposure(self, mean_luma: float) -> None:
+        """Restore auto exposure if scene gets too dark after applying low exposure."""
+        if self._cap is None or not self.is_opened() or not sys.platform.startswith("win"):
+            return
+        if self._short_exposure_applied and mean_luma < 65.0:
+            self._apply_exposure_hint(self._cap, short=False)
 
     def is_opened(self) -> bool:
         """Return True if the capture device is currently open."""
@@ -162,6 +196,7 @@ class WebcamCapture:
             self._cap.release()
             self._cap = None
         self._fps_counter.reset()
+        self._short_exposure_applied = False
 
     def __enter__(self) -> "WebcamCapture":
         if not self.open():

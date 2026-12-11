@@ -1,7 +1,8 @@
-"""Layered drawing canvas, cached dirty-region compositing, tile undo/redo, and PNG export."""
+"""Layered drawing canvas, smooth fast-curve strokes, cached compositing, and tile undo/redo."""
 
 from __future__ import annotations
 
+import math
 import zlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -62,7 +63,7 @@ def _merge_bboxes(
 
 
 class DrawingEngine:
-    """Maintains an independent BGRA drawing layer with fast compositing and tile undo/redo."""
+    """Maintains an independent BGRA drawing layer with curve interpolation and cached compositing."""
 
     MIN_BRUSH_THICKNESS = 2
     MAX_BRUSH_THICKNESS = 48
@@ -77,6 +78,7 @@ class DrawingEngine:
         brush_thickness: int = 8,
         eraser_thickness: int = 30,
         max_history: int = 30,
+        curve_interpolation: bool = True,
     ) -> None:
         if width <= 0 or height <= 0:
             raise ValueError("Canvas width and height must be positive.")
@@ -89,6 +91,7 @@ class DrawingEngine:
         self.height = height
         self.palette = palette
         self.max_history = max_history
+        self.curve_interpolation = curve_interpolation
 
         self._active_color_index = 0
         self.eraser_mode = False
@@ -108,15 +111,13 @@ class DrawingEngine:
         self._alpha1_scratch: np.ndarray = np.empty((height, width), dtype=np.uint8)
         self._composite_buf: np.ndarray = np.empty((height, width, 3), dtype=np.uint8)
 
-        # Overall non-empty artwork bounding box: (y1, y2, x1, x2) or None.
         self._dirty_bbox: tuple[int, int, int, int] | None = None
 
-        # Compressed diff history stacks.
         self._undo_stack: list[_CanvasPatch] = []
         self._redo_stack: list[_CanvasPatch] = []
 
-        # Active stroke tracking.
         self._in_stroke = False
+        self._prev_point: tuple[int, int] | None = None
         self._last_point: tuple[int, int] | None = None
         self._stroke_bbox: tuple[int, int, int, int] | None = None
         self._stroke_pre_dirty_bbox: tuple[int, int, int, int] | None = None
@@ -189,7 +190,6 @@ class DrawingEngine:
         return self.eraser_mode
 
     def _sync_cache_region(self, y1: int, y2: int, x1: int, x2: int) -> None:
-        """Synchronize premultiplied FG and inverse-alpha cache for a dirty ROI."""
         if y2 <= y1 or x2 <= x1:
             return
         np.copyto(self._fg_cache[y1:y2, x1:x2], self.canvas[y1:y2, x1:x2, :3])
@@ -200,10 +200,7 @@ class DrawingEngine:
         self._inv_alpha3_cache[y1:y2, x1:x2, 2] = inv_slice
 
     def sync_cache_full(self) -> None:
-        """Rebuild cached compositing buffers and dirty bounding box from `self.canvas`.
-
-        Call this only if external code mutates `self.canvas` directly.
-        """
+        """Rebuild cached compositing buffers and dirty bounding box from `self.canvas`."""
         self._sync_cache_region(0, self.height, 0, self.width)
         ys, xs = np.nonzero(self.canvas[:, :, 3])
         if ys.size == 0:
@@ -248,15 +245,13 @@ class DrawingEngine:
             min(self.width, x_max + pad + 1),
         )
 
-    def _draw_segment(self, p1: tuple[int, int], p2: tuple[int, int] | None = None) -> None:
-        if self.eraser_mode:
-            bgra = (0, 0, 0, 0)
-            thickness = self._eraser_thickness
-        else:
-            b, g, r = self.active_color.bgr
-            bgra = (b, g, r, 255)
-            thickness = self._brush_thickness
-
+    def _draw_primitive(
+        self,
+        p1: tuple[int, int],
+        p2: tuple[int, int] | None,
+        bgra: tuple[int, int, int, int],
+        thickness: int,
+    ) -> None:
         if p2 is None or p1 == p2:
             cv2.circle(self.canvas, p1, max(1, thickness // 2), bgra, -1, cv2.LINE_AA)
         else:
@@ -267,6 +262,61 @@ class DrawingEngine:
         self._stroke_bbox = _merge_bboxes(self._stroke_bbox, seg_box)
         if not self.eraser_mode:
             self._dirty_bbox = _merge_bboxes(self._dirty_bbox, seg_box)
+
+    def _draw_segment(self, p1: tuple[int, int], p2: tuple[int, int] | None = None) -> None:
+        if self.eraser_mode:
+            bgra = (0, 0, 0, 0)
+            thickness = self._eraser_thickness
+        else:
+            b, g, r = self.active_color.bgr
+            bgra = (b, g, r, 255)
+            thickness = self._brush_thickness
+
+        if p2 is None or p1 == p2:
+            self._draw_primitive(p1, None, bgra, thickness)
+            return
+
+        dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if (
+            self.curve_interpolation
+            and not self.eraser_mode
+            and self._prev_point is not None
+            and dist >= 16.0
+        ):
+            p0 = self._prev_point
+            v0x, v0y = p1[0] - p0[0], p1[1] - p0[1]
+            v1x, v1y = p2[0] - p1[0], p2[1] - p1[1]
+            n0 = math.hypot(v0x, v0y)
+            n1 = dist
+            if n0 >= 4.0:
+                cos_turn = (v0x * v1x + v0y * v1y) / (n0 * n1)
+                # Preserve sharp corners/zigzags; only smooth genuine fast curves.
+                if 0.25 <= cos_turn < 0.996:
+                    # Zero-lag cubic Hermite curve from p1 to p2 aligned with incoming tangent.
+                    tx, ty = p2[0] - p0[0], p2[1] - p0[1]
+                    t_norm = math.hypot(tx, ty)
+                    if t_norm > 1e-4:
+                        m1x = (tx / t_norm) * n1
+                        m1y = (ty / t_norm) * n1
+                        m2x, m2y = float(v1x), float(v1y)
+                        steps = min(8, max(3, int(dist // 18)))
+                        prev_pt = p1
+                        for s in range(1, steps + 1):
+                            u = s / steps
+                            u2 = u * u
+                            u3 = u2 * u
+                            h00 = 2 * u3 - 3 * u2 + 1
+                            h10 = u3 - 2 * u2 + u
+                            h01 = -2 * u3 + 3 * u2
+                            h11 = u3 - u2
+                            qx = h00 * p1[0] + h10 * m1x + h01 * p2[0] + h11 * m2x
+                            qy = h00 * p1[1] + h10 * m1y + h01 * p2[1] + h11 * m2y
+                            cur_pt = self._clamp_point(qx, qy)
+                            self._draw_primitive(prev_pt, cur_pt, bgra, thickness)
+                            prev_pt = cur_pt
+                        return
+
+        self._draw_primitive(p1, p2, bgra, thickness)
 
     def _push_patch(self, patch: _CanvasPatch) -> None:
         self._undo_stack.append(patch)
@@ -296,6 +346,7 @@ class DrawingEngine:
                 )
                 self._push_patch(patch)
         self._in_stroke = False
+        self._prev_point = None
         self._last_point = None
         self._stroke_bbox = None
         self._stroke_pre_dirty_bbox = None
@@ -306,6 +357,7 @@ class DrawingEngine:
         point = self._clamp_point(x, y)
         if not self._in_stroke:
             self._in_stroke = True
+            self._prev_point = None
             self._stroke_bbox = None
             self._stroke_pre_dirty_bbox = self._dirty_bbox
             if self._stroke_baseline is None or self._stroke_baseline.shape != self.canvas.shape:
@@ -322,10 +374,11 @@ class DrawingEngine:
             self.start_stroke(point[0], point[1])
             return
         self._draw_segment(self._last_point, point)
+        self._prev_point = self._last_point
         self._last_point = point
 
     def end_stroke(self) -> None:
-        """Finish the active stroke cleanly and commit compressed undo diff."""
+        """Finish the active stroke cleanly so unrelated positions are never connected."""
         self._commit_active_stroke()
 
     def has_content(self) -> bool:
@@ -438,11 +491,7 @@ class DrawingEngine:
         frame_bgr: np.ndarray,
         dst: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Alpha-composite the drawing layer onto a BGR frame using cached dirty-ROI SIMD ops.
-
-        When `dst` is provided with shape `(height, width, 3)` uint8, writes directly into `dst`
-        with zero heap allocations. Otherwise writes into an internal buffer and returns a copy.
-        """
+        """Alpha-composite the drawing layer onto a BGR frame using cached dirty-ROI SIMD ops."""
         h, w = frame_bgr.shape[:2]
         if w != self.width or h != self.height:
             layer = cv2.resize(self.canvas, (w, h), interpolation=cv2.INTER_LINEAR)
