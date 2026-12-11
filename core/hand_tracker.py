@@ -1,4 +1,4 @@
-"""MediaPipe HandLandmarker wrapper and geometric finger-state detector."""
+"""MediaPipe HandLandmarker wrapper, geometric finger-state classifier, and skeleton renderer."""
 
 from __future__ import annotations
 
@@ -15,14 +15,17 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
 # Canonical 21-landmark MediaPipe hand topology connections
-HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
-    (0, 1), (1, 2), (2, 3), (3, 4),        # Thumb
-    (0, 5), (5, 6), (6, 7), (7, 8),        # Index
-    (0, 9), (9, 10), (10, 11), (11, 12),   # Middle
-    (0, 13), (13, 14), (14, 15), (15, 16), # Ring
-    (0, 17), (17, 18), (18, 19), (19, 20), # Pinky
-    (5, 9), (9, 13), (13, 17),             # Palm arch
+PALM_CONNECTIONS: tuple[tuple[int, int], ...] = (
+    (0, 1), (0, 5), (0, 17), (5, 9), (9, 13), (13, 17),
 )
+FINGER_CONNECTIONS: tuple[tuple[int, int], ...] = (
+    (1, 2), (2, 3), (3, 4),        # Thumb
+    (5, 6), (6, 7), (7, 8),        # Index
+    (9, 10), (10, 11), (11, 12),   # Middle
+    (13, 14), (14, 15), (15, 16),  # Ring
+    (17, 18), (18, 19), (19, 20),  # Pinky
+)
+HAND_CONNECTIONS: tuple[tuple[int, int], ...] = PALM_CONNECTIONS + FINGER_CONNECTIONS
 
 WRIST = 0
 THUMB_CMC = 1
@@ -76,7 +79,13 @@ class FingerStates:
     @property
     def extended_count(self) -> int:
         """Total number of extended fingers."""
-        return int(self.thumb) + int(self.index) + int(self.middle) + int(self.ring) + int(self.pinky)
+        return (
+            int(self.thumb)
+            + int(self.index)
+            + int(self.middle)
+            + int(self.ring)
+            + int(self.pinky)
+        )
 
     def as_tuple(self) -> tuple[bool, bool, bool, bool, bool]:
         """Return (thumb, index, middle, ring, pinky)."""
@@ -85,7 +94,7 @@ class FingerStates:
 
 @dataclass(frozen=True)
 class HandDetection:
-    """Detected hand landmarks, handedness, and derived finger states."""
+    """Detected hand landmarks, genuine model confidence, and derived finger states."""
 
     handedness: str
     confidence: float
@@ -99,8 +108,15 @@ def _dist2d(a: Landmark, b: Landmark) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
-def _dot2d(ax: float, ay: float, bx: float, by: float) -> float:
-    return ax * bx + ay * by
+def _segment_cos(a: Landmark, b: Landmark, c: Landmark) -> float:
+    """Cosine of angle between vectors (b - a) and (c - b)."""
+    v1x, v1y = b.x - a.x, b.y - a.y
+    v2x, v2y = c.x - b.x, c.y - b.y
+    n1 = math.hypot(v1x, v1y)
+    n2 = math.hypot(v2x, v2y)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 0.0
+    return (v1x * v2x + v1y * v2y) / (n1 * n2)
 
 
 def _is_finger_extended(
@@ -109,8 +125,9 @@ def _is_finger_extended(
     pip_idx: int,
     dip_idx: int,
     tip_idx: int,
+    palm_scale: float,
 ) -> bool:
-    """Determine if a non-thumb finger is extended using orientation-invariant geometry."""
+    """Classify non-thumb extension using orientation-invariant distances and joint angles."""
     wrist = landmarks[WRIST]
     mcp = landmarks[mcp_idx]
     pip = landmarks[pip_idx]
@@ -123,40 +140,29 @@ def _is_finger_extended(
     dist_tip_mcp = _dist2d(tip, mcp)
     dist_pip_mcp = _dist2d(pip, mcp)
 
-    # Tip must reach noticeably past PIP both from the wrist and from the knuckle.
     radial_extended = (
-        dist_tip_wrist > dist_pip_wrist * 1.12
-        and dist_tip_wrist > dist_dip_wrist * 1.02
-        and dist_tip_mcp > dist_pip_mcp * 1.20
+        dist_tip_wrist > dist_pip_wrist * 1.10
+        and dist_tip_wrist > dist_dip_wrist * 1.01
+        and dist_tip_mcp > dist_pip_mcp * 1.18
+        and (dist_tip_mcp / palm_scale) > 0.35
     )
     if not radial_extended:
         return False
 
-    # Proximal segment (MCP -> PIP) and distal segment (PIP -> TIP) should align forward.
-    v1x, v1y = pip.x - mcp.x, pip.y - mcp.y
-    v2x, v2y = tip.x - pip.x, tip.y - pip.y
-    n1 = math.hypot(v1x, v1y)
-    n2 = math.hypot(v2x, v2y)
-    if n1 < 1e-6 or n2 < 1e-6:
-        return False
-    cos_angle = _dot2d(v1x, v1y, v2x, v2y) / (n1 * n2)
-    return cos_angle > 0.35
+    cos_proximal = _segment_cos(mcp, pip, tip)
+    cos_distal = _segment_cos(pip, dip, tip)
+    return cos_proximal > 0.32 and cos_distal > 0.25
 
 
-def _is_thumb_extended(landmarks: Sequence[Landmark]) -> bool:
-    """Determine if the thumb is extended using mirror-invariant palm geometry."""
-    wrist = landmarks[WRIST]
+def _is_thumb_extended(landmarks: Sequence[Landmark], palm_scale: float) -> bool:
+    """Classify thumb extension using mirror-invariant palm ratios and joint alignment."""
     cmc = landmarks[THUMB_CMC]
     mcp = landmarks[THUMB_MCP]
     ip = landmarks[THUMB_IP]
     tip = landmarks[THUMB_TIP]
     index_mcp = landmarks[INDEX_MCP]
-    middle_mcp = landmarks[MIDDLE_MCP]
     pinky_mcp = landmarks[PINKY_MCP]
 
-    palm_scale = max(_dist2d(wrist, middle_mcp), _dist2d(index_mcp, pinky_mcp), 1e-5)
-
-    # Extended thumb moves away from both the index knuckle and the pinky knuckle.
     tip_to_pinky = _dist2d(tip, pinky_mcp)
     mcp_to_pinky = _dist2d(mcp, pinky_mcp)
     ip_to_pinky = _dist2d(ip, pinky_mcp)
@@ -172,14 +178,7 @@ def _is_thumb_extended(landmarks: Sequence[Landmark]) -> bool:
     if not away_from_palm:
         return False
 
-    v1x, v1y = mcp.x - cmc.x, mcp.y - cmc.y
-    v2x, v2y = tip.x - ip.x, tip.y - ip.y
-    n1 = math.hypot(v1x, v1y)
-    n2 = math.hypot(v2x, v2y)
-    if n1 < 1e-6 or n2 < 1e-6:
-        return False
-    cos_angle = _dot2d(v1x, v1y, v2x, v2y) / (n1 * n2)
-    return cos_angle > 0.20
+    return _segment_cos(cmc, mcp, tip) > 0.20 and _segment_cos(mcp, ip, tip) > 0.20
 
 
 def detect_finger_states(
@@ -188,16 +187,21 @@ def detect_finger_states(
 ) -> FingerStates:
     """Classify all five fingers as extended (True) or folded (False).
 
-    The `handedness` parameter is accepted for API symmetry; geometric ratios
-    against palm landmarks work identically for left and right hands.
+    Uses palm-normalized distances and joint angles that behave symmetrically
+    across left and right hands and across camera orientations.
     """
     if len(landmarks) < 21:
         raise ValueError(f"Expected 21 hand landmarks, got {len(landmarks)}.")
 
-    _ = handedness  # Symmetric palm geometry handles Left and Right identically.
-    thumb = _is_thumb_extended(landmarks)
+    _ = handedness  # Symmetric palm-relative geometry handles Left and Right identically.
+    palm_scale = max(
+        _dist2d(landmarks[WRIST], landmarks[MIDDLE_MCP]),
+        _dist2d(landmarks[INDEX_MCP], landmarks[PINKY_MCP]),
+        1e-5,
+    )
+    thumb = _is_thumb_extended(landmarks, palm_scale)
     states = {
-        name: _is_finger_extended(landmarks, mcp, pip, dip, tip)
+        name: _is_finger_extended(landmarks, mcp, pip, dip, tip, palm_scale)
         for name, mcp, pip, dip, tip in _FINGER_INDICES
     }
     return FingerStates(
@@ -226,9 +230,9 @@ class HandTracker:
         self,
         model_path: str | Path = "models/hand_landmarker.task",
         num_hands: int = 1,
-        min_detection_confidence: float = 0.6,
-        min_presence_confidence: float = 0.6,
-        min_tracking_confidence: float = 0.5,
+        min_detection_confidence: float = 0.60,
+        min_presence_confidence: float = 0.60,
+        min_tracking_confidence: float = 0.55,
         mirrored_input: bool = True,
         running_mode: str = "VIDEO",
     ) -> None:
@@ -272,7 +276,7 @@ class HandTracker:
         timestamp_ms: int | None = None,
     ) -> list[HandDetection]:
         """Detect hands in a BGR frame and return structured HandDetection objects."""
-        if frame_bgr is None or frame_bgr.size == 0:
+        if frame_bgr is None or frame_bgr.size == 0 or self._landmarker is None:
             return []
 
         height, width = frame_bgr.shape[:2]
@@ -281,7 +285,7 @@ class HandTracker:
 
         if self._running_mode == "VIDEO":
             if timestamp_ms is None:
-                timestamp_ms = int(time.perf_counter() * 1000)
+                timestamp_ms = int(time.monotonic() * 1000)
             if timestamp_ms <= self._last_timestamp_ms:
                 timestamp_ms = self._last_timestamp_ms + 1
             self._last_timestamp_ms = timestamp_ms
@@ -295,13 +299,13 @@ class HandTracker:
         detections: list[HandDetection] = []
         for idx, raw_landmarks in enumerate(result.hand_landmarks):
             raw_handedness = "Right"
-            confidence = 1.0
+            confidence = 0.0
             if result.handedness and idx < len(result.handedness) and result.handedness[idx]:
                 category = result.handedness[idx][0]
                 raw_handedness = getattr(category, "category_name", None) or getattr(
                     category, "display_name", "Right"
                 )
-                confidence = float(getattr(category, "score", 1.0))
+                confidence = float(getattr(category, "score", 0.0))
 
             handedness = _normalize_handedness(raw_handedness, self.mirrored_input)
             landmarks = tuple(
@@ -330,37 +334,61 @@ class HandTracker:
         return detections
 
     @staticmethod
-    def select_primary_hand(detections: Sequence[HandDetection]) -> HandDetection | None:
-        """Select the highest-confidence detected hand, or None if no hands found."""
+    def select_primary_hand(
+        detections: Sequence[HandDetection],
+        min_confidence: float = 0.0,
+    ) -> HandDetection | None:
+        """Select highest-confidence hand above threshold, or None if unavailable."""
         if not detections:
             return None
-        return max(detections, key=lambda d: d.confidence)
+        best = max(detections, key=lambda d: d.confidence)
+        if best.confidence < min_confidence:
+            return None
+        return best
 
     @staticmethod
     def draw_landmarks(
         frame: np.ndarray,
         detection: HandDetection,
         highlight_index: bool = True,
+        minimal: bool = False,
+        show_confidence: bool = False,
     ) -> np.ndarray:
-        """Render all 21 landmarks and skeleton connections onto a BGR frame."""
+        """Render clean anti-aliased 21-landmark hand skeleton onto a BGR frame."""
         points = detection.pixel_landmarks
-        for start_idx, end_idx in HAND_CONNECTIONS:
-            cv2.line(
-                frame,
-                points[start_idx],
-                points[end_idx],
-                (200, 210, 220),
-                2,
-                cv2.LINE_AA,
-            )
+        if minimal:
+            for start_idx, end_idx in FINGER_CONNECTIONS:
+                cv2.line(frame, points[start_idx], points[end_idx], (185, 200, 215), 1, cv2.LINE_AA)
+            if highlight_index:
+                cv2.circle(frame, points[INDEX_TIP], 6, (0, 230, 255), -1, cv2.LINE_AA)
+            return frame
+
+        for start_idx, end_idx in PALM_CONNECTIONS:
+            cv2.line(frame, points[start_idx], points[end_idx], (120, 145, 175), 2, cv2.LINE_AA)
+        for start_idx, end_idx in FINGER_CONNECTIONS:
+            cv2.line(frame, points[start_idx], points[end_idx], (210, 225, 238), 2, cv2.LINE_AA)
 
         for idx, pt in enumerate(points):
             if highlight_index and idx == INDEX_TIP:
-                cv2.circle(frame, pt, 8, (0, 230, 255), -1, cv2.LINE_AA)
+                cv2.circle(frame, pt, 7, (0, 230, 255), -1, cv2.LINE_AA)
                 cv2.circle(frame, pt, 10, (255, 255, 255), 2, cv2.LINE_AA)
             else:
-                cv2.circle(frame, pt, 4, (70, 220, 120), -1, cv2.LINE_AA)
-                cv2.circle(frame, pt, 5, (30, 30, 30), 1, cv2.LINE_AA)
+                cv2.circle(frame, pt, 4, (75, 220, 130), -1, cv2.LINE_AA)
+                cv2.circle(frame, pt, 5, (28, 30, 36), 1, cv2.LINE_AA)
+
+        if show_confidence and detection.confidence > 0.0:
+            wx, wy = points[WRIST]
+            label = f"{detection.handedness} {detection.confidence * 100:.0f}%"
+            cv2.putText(
+                frame,
+                label,
+                (max(8, wx - 40), min(frame.shape[0] - 54, wy + 24)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (225, 240, 255),
+                1,
+                cv2.LINE_AA,
+            )
         return frame
 
     def close(self) -> None:

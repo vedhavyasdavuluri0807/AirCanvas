@@ -1,7 +1,8 @@
-"""Webcam capture and FPS tracking utilities for AirCanvas."""
+"""Cross-platform webcam capture and FPS tracking utilities for AirCanvas."""
 
 from __future__ import annotations
 
+import sys
 import time
 from collections import deque
 from typing import Callable
@@ -10,8 +11,20 @@ import cv2
 import numpy as np
 
 
+def default_camera_backend() -> int | None:
+    """Select the preferred native OpenCV capture backend for the host OS."""
+    if sys.platform == "darwin":
+        return getattr(cv2, "CAP_AVFOUNDATION", None)
+    if sys.platform.startswith("win"):
+        # Default MSMF handles MJPG USB cameras cleanly; DSHOW is used as fallback.
+        return None
+    if sys.platform.startswith("linux"):
+        return getattr(cv2, "CAP_V4L2", None)
+    return None
+
+
 class FPSCounter:
-    """Sliding-window frames-per-second estimator."""
+    """Sliding-window frames-per-second estimator using monotonic time."""
 
     def __init__(
         self,
@@ -45,7 +58,7 @@ class FPSCounter:
 
 
 class WebcamCapture:
-    """Manages local OpenCV webcam capture with optional horizontal mirroring."""
+    """Manages local OpenCV webcam capture with cross-platform backend selection."""
 
     def __init__(
         self,
@@ -66,25 +79,40 @@ class WebcamCapture:
         self._cap: cv2.VideoCapture | None = None
         self._fps_counter = FPSCounter()
 
+    def _open_capture(self, backend: int | None) -> cv2.VideoCapture:
+        if backend is not None:
+            return cv2.VideoCapture(self.device_index, backend)
+        return cv2.VideoCapture(self.device_index)
+
     def open(self) -> bool:
-        """Open the webcam device and apply capture properties."""
+        """Open the webcam device using native backend and apply capture properties."""
         if self.is_opened():
             return True
 
-        if self.backend is not None:
-            cap = cv2.VideoCapture(self.device_index, self.backend)
-        else:
-            cap = cv2.VideoCapture(self.device_index)
+        preferred_backend = (
+            self.backend if self.backend is not None else default_camera_backend()
+        )
+        cap = self._open_capture(preferred_backend)
+
+        # Fallback on Windows to DirectShow if default backend failed.
+        if not cap.isOpened() and self.backend is None and sys.platform.startswith("win"):
+            cap.release()
+            dshow = getattr(cv2, "CAP_DSHOW", None)
+            if dshow is not None:
+                cap = self._open_capture(dshow)
 
         if not cap.isOpened():
             cap.release()
             return False
 
-        cap.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG")))
+        # Avoid Windows-specific MJPG/buffer tweaks on macOS AVFoundation.
+        if sys.platform != "darwin":
+            cap.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*"MJPG")))
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
+
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.requested_width))
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.requested_height))
         cap.set(cv2.CAP_PROP_FPS, float(self.target_fps))
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
 
         self._cap = cap
         self._fps_counter.reset()

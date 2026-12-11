@@ -2,20 +2,20 @@
 
 **Draw beyond the screen.**
 
-AirCanvas is an open-source, fully offline desktop application that lets you draw in the air using real-time hand gestures and a standard webcam—with zero cloud APIs, zero telemetry, and CPU-only inference.
+AirCanvas (`v0.1.2`) is an open-source, fully offline desktop application that lets you draw in the air using real-time hand gestures and a standard webcam—with zero cloud APIs, zero telemetry, and CPU-only inference.
 
 ---
 
-## Features (MVP)
+## What's New in v0.1.2 (Vision & Performance Update)
 
-- **Real-Time Hand Tracking (CPU-Only):** MediaPipe `HandLandmarker` tracks 21 3D hand landmarks for both **left and right hands** at a target of 30 FPS on mirrored webcam video.
-- **Low-Jitter Smoothing:** Adaptive 2D One Euro Filter eliminates hand tremor during slow, precise drawing while keeping fast strokes responsive.
-- **Gesture Controls with Debouncing:**
-  - **Index finger raised:** Draw continuous anti-aliased strokes.
-  - **Index + middle fingers raised:** Selection mode (hover over the top toolbar to pick colors, eraser, brush size, undo/redo, clear, or save).
-  - **Closed fist:** Pause drawing cleanly without stray lines.
-  - **Open palm held for 3 seconds:** Clear canvas (with visual countdown bar and full undo support).
-- **Layered Drawing Engine:** Separate BGRA drawing layer composited over the live webcam feed, with color palette, adjustable brush/eraser thickness, multi-step undo/redo, and PNG export (`exports/`).
+- **Fast Dirty-Region Compositing (`DrawingEngine`):** Cached premultiplied color and inverse-alpha buffers with OpenCV SIMD blending cut 100%-coverage 1280×720 canvas compositing from **164.35 ms** down to **~1.1–1.6 ms** while preserving anti-aliased strokes and transparency.
+- **Compressed Tile Undo/Redo:** Stores zlib-compressed dirty bounding-box patches instead of full-frame 3.7 MB snapshots.
+- **Asynchronous Capture & Inference (`AsyncVisionPipeline`):** Separates camera capture and MediaPipe inference onto worker threads using a bounded 1-slot latest-frame buffer (no busy-waiting, stale gesture protection, monotonic timestamps).
+- **Adaptive Low-Light Preprocessing (`AdaptivePreprocessor`):** Automatically bypasses enhancement when lighting is sufficient, applying lightweight gamma/CLAHE only in dark/low-contrast scenes while keeping the displayed camera preview natural.
+- **Precision Tracking & Gesture Hysteresis:** Velocity-aware 2D One Euro Filter with single-frame jump rejection, plus hysteresis separating `SELECT` from `DRAW` to prevent accidental dots/strokes.
+- **Vision Quality Presets:** `performance`, `balanced`, `precision`, and `auto` (dynamic FPS-guided preset selection), plus a live technical debug HUD (`D` key or `--debug`).
+- **Cross-Platform Backends:** Native Windows (`MSMF` / `DSHOW` fallback) and macOS Apple Silicon (`AVFoundation`) support.
+- **Automated Benchmark Suite (`benchmark.py`):** Reproducible JSON/CSV benchmarks for FPS, latency, jitter reduction, gesture accuracy, CPU/RAM usage, and 0%–100% canvas coverage.
 
 ---
 
@@ -23,14 +23,19 @@ AirCanvas is an open-source, fully offline desktop application that lets you dra
 
 ```text
 AirCanvas/
-├── main.py                 # OpenCV MVP desktop interface & main event loop
+├── main.py                 # OpenCV MVP desktop interface & async/sync app loop
+├── benchmark.py            # Automated performance & accuracy benchmark CLI
 ├── core/
 │   ├── __init__.py
-│   ├── camera.py           # Webcam capture, mirroring, and FPS counter
-│   ├── hand_tracker.py     # MediaPipe HandLandmarker wrapper & finger geometry
-│   ├── gesture_engine.py   # Gesture classification, debouncing, 3s clear-hold
-│   ├── drawing_engine.py   # Separate BGRA canvas, undo/redo, PNG export
-│   └── smoothing.py        # Adaptive 2D One Euro Filter & EMA smoother
+│   ├── benchmark.py        # Benchmark runner + JSON/CSV report exporters
+│   ├── camera.py           # Cross-platform webcam capture & FPS counter
+│   ├── drawing_engine.py   # Cached dirty-ROI BGRA canvas, tile undo/redo, PNG export
+│   ├── gesture_engine.py   # Gesture classification, hysteresis, 3s clear-hold
+│   ├── hand_tracker.py     # MediaPipe HandLandmarker wrapper & geometric fingers
+│   ├── pipeline.py         # Async capture/inference workers & latest-frame buffer
+│   ├── preprocessing.py    # Adaptive low-light inference preprocessor
+│   ├── presets.py          # Quality presets & AutoPresetController
+│   └── smoothing.py        # Velocity-aware One Euro Filter & jump rejection
 ├── models/
 │   └── hand_landmarker.task
 ├── assets/
@@ -41,37 +46,56 @@ AirCanvas/
 
 ---
 
-## Setup
+## Installation
 
-### 1. Create and activate a virtual environment
+### Windows (x64)
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-```
-
-### 2. Install dependencies
-
-```powershell
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-### 3. Model asset
+### macOS (Apple Silicon ARM64 / Native Python)
 
-AirCanvas uses MediaPipe's local `hand_landmarker.task` stored at `models/hand_landmarker.task` for 100% offline execution.
+Ensure you are running native `arm64` Python (e.g., via Homebrew or python.org universal2):
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install --upgrade pip
+python3 -m pip install -r requirements.txt
+```
+
+> **Note:** On macOS, grant Camera access to your terminal or IDE in **System Settings → Privacy & Security → Camera**. AirCanvas uses Apple's native `AVFoundation` backend without Windows-specific camera flags.
+
+### Model Asset
+
+AirCanvas uses MediaPipe's local `hand_landmarker.task` stored at `models/hand_landmarker.task` for 100% offline CPU execution.
 
 ---
 
 ## Launch AirCanvas
 
 ```powershell
+# Windows (default: Auto preset, 1280x720, 30 FPS target)
 .\.venv\Scripts\python.exe main.py
+```
+
+```bash
+# macOS / Linux
+python3 main.py
 ```
 
 Optional flags:
 
-```powershell
-.\.venv\Scripts\python.exe main.py --camera 0 --width 1280 --height 720 --fps 30
+```text
+--preset {performance,balanced,precision,auto}   Vision quality preset (default: auto)
+--debug                                          Show live technical debug HUD
+--sync                                           Run capture/inference synchronously
+--camera 0                                       Webcam device index
+--width 1280 --height 720 --fps 30               Capture dimensions and target FPS
 ```
 
 ---
@@ -87,16 +111,39 @@ Optional flags:
 | `E` | Toggle Eraser |
 | `+` / `-` (or `]` / `[`) | Increase / decrease brush or eraser size |
 | `1` – `8` | Quick-select palette color |
+| `P` | Cycle vision quality preset (`AUTO` / `PERFORMANCE` / `BALANCED` / `PRECISION`) |
+| `D` | Toggle technical debug HUD |
 | `L` | Toggle hand landmark overlay |
 | `Q` / `Esc` | Quit |
 
 ---
 
-## Running Tests
+## Running Tests & Benchmarks
 
 ```powershell
+# Run full automated test suite
 .\.venv\Scripts\python.exe -m pytest -v
+
+# Run reproducible offline benchmark (exports JSON + CSV to benchmarks/)
+.\.venv\Scripts\python.exe benchmark.py --preset balanced --frames 60
+.\.venv\Scripts\python.exe benchmark.py --preset performance --frames 60
+
+# Optional: benchmark with a supplied local test video (never records webcam)
+.\.venv\Scripts\python.exe benchmark.py --preset balanced --video path/to/test.mp4
 ```
+
+### Measured Before vs. After Compositing & Pipeline Results (Windows 11, 14-core Intel, 1280×720)
+
+| Metric | v0.1.0 Baseline | v0.1.2 (`balanced`) | v0.1.2 (`performance`) |
+| --- | --- | --- | --- |
+| 0% Canvas Composite | 2.34 ms | 0.227 ms | 0.253 ms |
+| 25% Canvas Composite | 40.13 ms | 0.708 ms | 0.541 ms |
+| 50% Canvas Composite | 72.27 ms | 1.130 ms | 0.820 ms |
+| 75% Canvas Composite | 120.71 ms | 1.059 ms | 0.895 ms |
+| 100% Canvas Composite | 164.35 ms | 1.606 ms | 1.066 ms |
+| Rendering FPS (40% drawn canvas, synthetic 30 FPS) | — | 30.04 FPS | 29.99 FPS |
+
+*Note: macOS Apple Silicon (`arm64`) execution path uses `CAP_AVFOUNDATION` in code and is ready for native verification on macOS hardware; all tests and benchmarks above were executed on Windows 11 x64.*
 
 ---
 

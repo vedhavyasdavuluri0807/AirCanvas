@@ -1,4 +1,4 @@
-"""Tests for DrawingEngine canvas layers, strokes, eraser, undo/redo, clear, and PNG export."""
+"""Regression tests for DrawingEngine cached compositing, memory efficiency, undo/redo, and PNG export."""
 
 import cv2
 import numpy as np
@@ -15,52 +15,76 @@ def test_stroke_drawing_and_separate_webcam_layer():
     engine.end_stroke()
 
     assert engine.has_content()
-    # Center of horizontal line must be opaque with active color
     b, g, r, a = engine.canvas[120, 120]
     assert a == 255
     assert (b, g, r) == engine.active_color.bgr
 
-    # Compositing must not mutate the input webcam frame
     webcam_frame = np.full((240, 320, 3), 50, dtype=np.uint8)
     webcam_copy = webcam_frame.copy()
-    composited = engine.composite_onto(webcam_frame)
+    dst = np.empty_like(webcam_frame)
+    composited = engine.composite_onto(webcam_frame, dst=dst)
 
+    assert composited is dst
     assert np.array_equal(webcam_frame, webcam_copy)
     assert tuple(composited[120, 120]) == engine.active_color.bgr
     assert tuple(composited[10, 10]) == (50, 50, 50)
 
 
-def test_undo_redo_and_clear_with_undo():
-    engine = DrawingEngine(width=200, height=200)
+def test_compositing_matches_reference_alpha_blend_across_coverages():
+    engine = DrawingEngine(width=320, height=240)
+    frame = np.random.default_rng(7).integers(20, 220, size=(240, 320, 3), dtype=np.uint8)
 
-    # Clearing empty canvas is a no-op
+    for cov in (0.0, 0.25, 0.5, 0.75, 1.0):
+        engine.canvas.fill(0)
+        rows = int(240 * cov)
+        if rows > 0:
+            engine.canvas[:rows, :, :] = (100, 160, 40, 180)
+        engine.sync_cache_full()
+
+        out = engine.composite_onto(frame)
+
+        # Reference premultiplied alpha blend
+        alpha = engine.canvas[:, :, 3:4].astype(np.float32) / 255.0
+        expected = np.clip(
+            engine.canvas[:, :, :3].astype(np.float32) + frame.astype(np.float32) * (1.0 - alpha),
+            0,
+            255,
+        ).astype(np.uint8)
+        assert np.max(np.abs(out.astype(np.int16) - expected.astype(np.int16))) <= 1
+
+
+def test_undo_redo_memory_efficiency_and_clear():
+    engine = DrawingEngine(width=1280, height=720)
+
     assert not engine.clear()
     assert not engine.can_undo()
 
-    # Stroke 1
-    engine.start_stroke(20, 20)
-    engine.continue_stroke(80, 20)
-    engine.end_stroke()
-    assert engine.canvas[20, 50, 3] == 255
+    # Draw 10 strokes; compressed dirty-tile history must remain tiny vs raw full-frame copies (~37 MB).
+    for i in range(10):
+        y = 50 + i * 50
+        engine.start_stroke(100, y)
+        engine.continue_stroke(400, y)
+        engine.end_stroke()
+
+    assert engine.history_memory_bytes() < 2 * 1024 * 1024
 
     # Clear with undo support
     assert engine.clear()
     assert not engine.has_content()
     assert engine.can_undo()
 
-    # Undo restores Stroke 1
+    # Undo restores all 10 strokes
     assert engine.undo()
     assert engine.has_content()
-    assert engine.canvas[20, 50, 3] == 255
+    assert engine.canvas[50, 250, 3] == 255
     assert engine.can_redo()
 
-    # Redo clears again
     assert engine.redo()
     assert not engine.has_content()
 
-    # Undo back to Stroke 1, then undo Stroke 1 itself
     assert engine.undo()
-    assert engine.undo()
+    for _ in range(10):
+        assert engine.undo()
     assert not engine.has_content()
 
 
@@ -81,7 +105,6 @@ def test_eraser_and_thickness_controls():
     engine.end_stroke()
     assert engine.canvas[100, 100, 3] == 0
 
-    # Thickness adjustments clamp properly
     engine.set_eraser(False)
     assert engine.adjust_thickness(100) == engine.MAX_BRUSH_THICKNESS
     assert engine.adjust_thickness(-100) == engine.MIN_BRUSH_THICKNESS
@@ -89,7 +112,7 @@ def test_eraser_and_thickness_controls():
 
 def test_save_png_all_backgrounds(tmp_path):
     engine = DrawingEngine(width=160, height=120)
-    engine.select_color(3)  # Yellow
+    engine.select_color(3)
     engine.start_stroke(20, 60)
     engine.continue_stroke(140, 60)
     engine.end_stroke()

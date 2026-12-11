@@ -19,9 +19,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Saved user artworks / exports
+# Saved user artworks & benchmark reports
 exports/
 saved_artworks/
+benchmarks/
 
 # IDE & OS files
 .vscode/

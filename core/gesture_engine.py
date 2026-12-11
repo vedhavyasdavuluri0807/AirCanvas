@@ -1,4 +1,4 @@
-"""Gesture classification, debouncing, and clear-hold state machine for AirCanvas."""
+"""Gesture classification, hysteresis debouncing, and 3-second clear-hold logic."""
 
 from __future__ import annotations
 
@@ -65,12 +65,14 @@ def classify_hand_pose(finger_states: FingerStates | None) -> Gesture:
 
 
 class GestureEngine:
-    """Debounces hand gestures, manages stroke boundaries, and triggers 3s palm clear."""
+    """Debounces hand gestures with hysteresis, stroke safety, and 3s palm clear."""
 
     def __init__(
         self,
         debounce_frames: int = 3,
         clear_hold_seconds: float = 3.0,
+        post_select_extra_frames: int = 2,
+        clear_grace_frames: int = 2,
         time_provider: Callable[[], float] | None = None,
     ) -> None:
         if debounce_frames < 1:
@@ -80,15 +82,19 @@ class GestureEngine:
 
         self.debounce_frames = debounce_frames
         self.clear_hold_seconds = clear_hold_seconds
+        self.post_select_extra_frames = max(0, post_select_extra_frames)
+        self.clear_grace_frames = max(1, clear_grace_frames)
         self._time_provider = time_provider or time.monotonic
 
         self._active_gesture: Gesture = Gesture.NONE
         self._candidate_gesture: Gesture = Gesture.NONE
         self._candidate_count: int = 0
         self._was_drawing: bool = False
+        self._post_select_guard: bool = False
 
         self._clear_hold_start: float | None = None
         self._clear_triggered_this_hold: bool = False
+        self._clear_miss_frames: int = 0
 
     @property
     def active_gesture(self) -> Gesture:
@@ -96,13 +102,15 @@ class GestureEngine:
         return self._active_gesture
 
     def reset(self) -> None:
-        """Reset all debouncing and clear-hold state."""
+        """Reset all debouncing, hysteresis, and clear-hold state."""
         self._active_gesture = Gesture.NONE
         self._candidate_gesture = Gesture.NONE
         self._candidate_count = 0
         self._was_drawing = False
+        self._post_select_guard = False
         self._clear_hold_start = None
         self._clear_triggered_this_hold = False
+        self._clear_miss_frames = 0
 
     def update(
         self,
@@ -118,8 +126,10 @@ class GestureEngine:
             self._candidate_gesture = Gesture.NONE
             self._candidate_count = 0
             self._active_gesture = Gesture.NONE
+            self._post_select_guard = False
             self._clear_hold_start = None
             self._clear_triggered_this_hold = False
+            self._clear_miss_frames = 0
 
             stroke_action = "end" if self._was_drawing else "none"
             self._was_drawing = False
@@ -133,14 +143,22 @@ class GestureEngine:
                 display_label=Gesture.NONE.value,
             )
 
-        # Debounce candidate transitions.
+        # Debounce candidate transitions with extra separation from SELECT/CLEAR -> DRAW.
         if raw_gesture == self._candidate_gesture:
             self._candidate_count += 1
         else:
             self._candidate_gesture = raw_gesture
             self._candidate_count = 1
 
-        if self._candidate_count >= self.debounce_frames:
+        required_frames = self.debounce_frames
+        if raw_gesture == Gesture.DRAW and self._post_select_guard:
+            required_frames += self.post_select_extra_frames
+
+        if self._candidate_count >= required_frames:
+            if raw_gesture in (Gesture.SELECT, Gesture.CLEAR_HOLD):
+                self._post_select_guard = True
+            elif raw_gesture in (Gesture.DRAW, Gesture.PAUSE):
+                self._post_select_guard = False
             self._active_gesture = raw_gesture
 
         # Prevent drawing the moment raw pose stops pointing (avoids gesture-switch tails).
@@ -158,10 +176,11 @@ class GestureEngine:
             stroke_action = "none"
         self._was_drawing = is_drawing
 
-        # Open palm 3-second hold timer for canvas clear.
+        # Open palm 3-second hold timer with short 1-frame flicker tolerance.
         clear_progress = 0.0
         should_clear = False
         if self._active_gesture == Gesture.CLEAR_HOLD:
+            self._clear_miss_frames = 0
             if self._clear_hold_start is None:
                 self._clear_hold_start = now
                 self._clear_triggered_this_hold = False
@@ -171,14 +190,19 @@ class GestureEngine:
                 should_clear = True
                 self._clear_triggered_this_hold = True
         else:
-            self._clear_hold_start = None
-            self._clear_triggered_this_hold = False
+            self._clear_miss_frames += 1
+            if self._clear_miss_frames >= self.clear_grace_frames:
+                self._clear_hold_start = None
+                self._clear_triggered_this_hold = False
 
         if self._active_gesture == Gesture.CLEAR_HOLD:
             if should_clear or self._clear_triggered_this_hold:
                 display_label = "CANVAS CLEARED"
             else:
-                remaining = max(0.0, self.clear_hold_seconds - (clear_progress * self.clear_hold_seconds))
+                remaining = max(
+                    0.0,
+                    self.clear_hold_seconds - (clear_progress * self.clear_hold_seconds),
+                )
                 display_label = f"HOLD PALM TO CLEAR ({remaining:.1f}s)"
         else:
             display_label = self._active_gesture.value
