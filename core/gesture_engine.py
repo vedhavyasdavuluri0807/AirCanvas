@@ -18,7 +18,27 @@ class Gesture(str, Enum):
     SELECT = "SELECT"
     PAUSE = "PAUSE"
     CLEAR_HOLD = "CLEAR HOLD"
+    HEART = "HEART"
+    THUMBS_UP = "THUMBS UP"
+    LOVE = "LOVE"
+    ROCK = "ROCK"
+    PARTY = "PARTY"
+    OK = "OK"
+    MIDDLE_FINGER = "MIDDLE FINGER"
     IDLE = "IDLE"
+
+
+REACTION_GESTURES: frozenset[Gesture] = frozenset(
+    {
+        Gesture.HEART,
+        Gesture.THUMBS_UP,
+        Gesture.LOVE,
+        Gesture.ROCK,
+        Gesture.PARTY,
+        Gesture.OK,
+        Gesture.MIDDLE_FINGER,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -32,6 +52,7 @@ class GestureState:
     clear_progress: float
     should_clear: bool
     display_label: str
+    is_reaction: bool = False
 
 
 def classify_hand_pose(finger_states: FingerStates | None) -> Gesture:
@@ -60,6 +81,26 @@ def classify_hand_pose(finger_states: FingerStates | None) -> Gesture:
     # Open palm (all five fingers extended)
     if thumb and index and middle and ring and pinky:
         return Gesture.CLEAR_HOLD
+
+    # Middle finger raised (index, ring, pinky folded; thumb relaxed or folded)
+    if not index and middle and not ring and not pinky:
+        return Gesture.MIDDLE_FINGER
+
+    # Thumb + Index + Pinky ("I Love You" sign)
+    if thumb and index and not middle and not ring and pinky:
+        return Gesture.LOVE
+
+    # Index + Pinky ("Rock On" sign)
+    if not thumb and index and not middle and not ring and pinky:
+        return Gesture.ROCK
+
+    # Thumb + Pinky ("Shaka / Party" sign)
+    if thumb and not index and not middle and not ring and pinky:
+        return Gesture.PARTY
+
+    # Thumb only raised
+    if thumb and not index and not middle and not ring and not pinky:
+        return Gesture.THUMBS_UP
 
     return Gesture.IDLE
 
@@ -120,10 +161,15 @@ class GestureEngine:
         self,
         finger_states: FingerStates | None,
         timestamp: float | None = None,
+        gesture_override: Gesture | None = None,
     ) -> GestureState:
         """Advance gesture state by one frame using real timestamps."""
         now = self._time_provider() if timestamp is None else timestamp
-        raw_gesture = classify_hand_pose(finger_states)
+        raw_gesture = (
+            gesture_override
+            if gesture_override is not None
+            else classify_hand_pose(finger_states)
+        )
 
         # Handle tracking loss immediately so stray strokes never bridge lost frames.
         if raw_gesture == Gesture.NONE:
@@ -160,7 +206,7 @@ class GestureEngine:
             required_frames += self.post_select_extra_frames
 
         if self._candidate_count >= required_frames:
-            if raw_gesture in (Gesture.SELECT, Gesture.CLEAR_HOLD):
+            if raw_gesture in (Gesture.SELECT, Gesture.CLEAR_HOLD) or raw_gesture in REACTION_GESTURES:
                 self._post_select_guard = True
             elif raw_gesture in (Gesture.DRAW, Gesture.PAUSE):
                 self._post_select_guard = False
@@ -231,4 +277,5 @@ class GestureEngine:
             clear_progress=clear_progress,
             should_clear=should_clear,
             display_label=display_label,
+            is_reaction=self._active_gesture in REACTION_GESTURES,
         )

@@ -6,7 +6,7 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import cv2
 import mediapipe as mp
@@ -246,6 +246,132 @@ def detect_finger_states(
     )
 
 
+def _dist2d_iso(a: Landmark, b: Landmark) -> float:
+    return math.hypot(a.x - b.x, a.y - b.y)
+
+
+def detect_two_hand_heart(
+    detections: Sequence[HandDetection],
+    aspect_ratio: float = 1.0,
+) -> tuple[bool, tuple[float, float] | None]:
+    """Detect a two-hand heart gesture and return `(detected, normalized_center)`."""
+    if len(detections) < 2:
+        return False, None
+
+    ranked = sorted(detections, key=lambda d: d.confidence, reverse=True)
+    a, b = ranked[0], ranked[1]
+    if len(a.landmarks) < 21 or len(b.landmarks) < 21:
+        return False, None
+
+    iso_a = _to_isotropic(a.landmarks, aspect_ratio)
+    iso_b = _to_isotropic(b.landmarks, aspect_ratio)
+    palm_a = max(
+        _dist3d(iso_a[WRIST], iso_a[MIDDLE_MCP]),
+        _dist3d(iso_a[INDEX_MCP], iso_a[PINKY_MCP]),
+        1e-5,
+    )
+    palm_b = max(
+        _dist3d(iso_b[WRIST], iso_b[MIDDLE_MCP]),
+        _dist3d(iso_b[INDEX_MCP], iso_b[PINKY_MCP]),
+        1e-5,
+    )
+    avg_palm = 0.5 * (palm_a + palm_b)
+
+    top_candidates = (
+        (iso_a[INDEX_TIP], iso_b[INDEX_TIP], a.landmarks[INDEX_TIP], b.landmarks[INDEX_TIP]),
+        (iso_a[MIDDLE_TIP], iso_b[MIDDLE_TIP], a.landmarks[MIDDLE_TIP], b.landmarks[MIDDLE_TIP]),
+        (iso_a[INDEX_TIP], iso_b[MIDDLE_TIP], a.landmarks[INDEX_TIP], b.landmarks[MIDDLE_TIP]),
+        (iso_a[MIDDLE_TIP], iso_b[INDEX_TIP], a.landmarks[MIDDLE_TIP], b.landmarks[INDEX_TIP]),
+    )
+    best_pair = min(top_candidates, key=lambda pair: _dist2d_iso(pair[0], pair[1]))
+    top_dist = _dist2d_iso(best_pair[0], best_pair[1])
+    thumb_dist = _dist2d_iso(iso_a[THUMB_TIP], iso_b[THUMB_TIP])
+    mcp_sep = _dist2d_iso(iso_a[INDEX_MCP], iso_b[INDEX_MCP])
+
+    top_y = 0.5 * (best_pair[0].y + best_pair[1].y)
+    bot_y = 0.5 * (iso_a[THUMB_TIP].y + iso_b[THUMB_TIP].y)
+    top_mid_x = 0.5 * (best_pair[0].x + best_pair[1].x)
+    bot_mid_x = 0.5 * (iso_a[THUMB_TIP].x + iso_b[THUMB_TIP].x)
+    heart_height = math.hypot(top_mid_x - bot_mid_x, top_y - bot_y)
+
+    # Reject flat-pressed prayer hands (small knuckle spread) while allowing
+    # touching wrists or thumb+index two-finger hearts.
+    is_heart = (
+        top_dist < 1.00 * avg_palm
+        and thumb_dist < 1.00 * avg_palm
+        and heart_height > 0.25 * avg_palm
+        and (bot_y - top_y) > 0.08 * avg_palm
+        and mcp_sep > 0.55 * avg_palm
+        and top_dist < mcp_sep * 0.88
+    )
+    if not is_heart:
+        return False, None
+
+    top_cx = 0.5 * (best_pair[2].x + best_pair[3].x)
+    top_cy = 0.5 * (best_pair[2].y + best_pair[3].y)
+    bot_cx = 0.5 * (a.landmarks[THUMB_TIP].x + b.landmarks[THUMB_TIP].x)
+    bot_cy = 0.5 * (a.landmarks[THUMB_TIP].y + b.landmarks[THUMB_TIP].y)
+    cx = min(max(0.5 * (top_cx + bot_cx), 0.0), 1.0)
+    cy = min(max(0.5 * (top_cy + bot_cy), 0.0), 1.0)
+    return True, (cx, cy)
+
+
+def detect_single_hand_pose_override(
+    landmarks: Sequence[Landmark],
+    finger_states: FingerStates,
+    aspect_ratio: float = 1.0,
+) -> str | None:
+    """Detect landmark-specific poses ('HEART', 'OK', or 'IDLE') beyond boolean finger states."""
+    if len(landmarks) < 21:
+        return None
+
+    iso = _to_isotropic(landmarks, aspect_ratio)
+    palm_scale = max(
+        _dist3d(iso[WRIST], iso[MIDDLE_MCP]),
+        _dist3d(iso[INDEX_MCP], iso[PINKY_MCP]),
+        1e-5,
+    )
+    pinch_dist = _dist3d(iso[THUMB_TIP], iso[INDEX_TIP])
+
+    # OK sign: thumb and index pinched together while middle, ring, pinky stay extended.
+    if (
+        finger_states.middle
+        and finger_states.ring
+        and finger_states.pinky
+        and pinch_dist < 0.40 * palm_scale
+    ):
+        return "OK"
+
+    # Finger heart: thumb and index meet/cross above knuckle while other 3 fingers fold.
+    heart_contact = min(pinch_dist, _dist3d(iso[THUMB_TIP], iso[INDEX_DIP]))
+    if (
+        not finger_states.middle
+        and not finger_states.ring
+        and not finger_states.pinky
+        and pinch_dist < 0.48 * palm_scale
+        and heart_contact < 0.36 * palm_scale
+    ):
+        raised_from_palm = (
+            _dist3d(iso[INDEX_TIP], iso[WRIST]) > _dist3d(iso[INDEX_MCP], iso[WRIST]) * 1.10
+            and _dist3d(iso[INDEX_TIP], iso[INDEX_MCP]) > 0.34 * palm_scale
+            and _dist3d(iso[THUMB_TIP], iso[THUMB_CMC]) > 0.45 * palm_scale
+            and _segment_cos3d(iso[WRIST], iso[INDEX_MCP], iso[INDEX_PIP]) > 0.05
+        )
+        if raised_from_palm:
+            return "HEART"
+
+    # Require upward thumb orientation for THUMBS_UP so resting sideways thumbs stay IDLE.
+    if finger_states == FingerStates(True, False, False, False, False):
+        pointing_up = (
+            iso[THUMB_TIP].y < iso[THUMB_CMC].y - 0.12 * palm_scale
+            and iso[THUMB_TIP].y < iso[THUMB_IP].y
+        )
+        if not pointing_up:
+            return "IDLE"
+
+    return None
+
+
 def _normalize_handedness(raw_label: str, mirrored_input: bool) -> str:
     """Correct MediaPipe handedness label when the input frame was horizontally flipped."""
     label = raw_label.strip().title()
@@ -381,14 +507,30 @@ class HandTracker:
     def select_primary_hand(
         detections: Sequence[HandDetection],
         min_confidence: float = 0.0,
+        preferred_wrist: tuple[float, float] | None = None,
+        active_pose_fn: Callable[[HandDetection], float] | None = None,
     ) -> HandDetection | None:
-        """Select highest-confidence hand above threshold, or None if unavailable."""
-        if not detections:
+        """Select primary hand using confidence, active-gesture priority, and wrist continuity."""
+        valid = [d for d in detections if d.confidence >= min_confidence]
+        if not valid:
             return None
-        best = max(detections, key=lambda d: d.confidence)
-        if best.confidence < min_confidence:
-            return None
-        return best
+        if len(valid) == 1:
+            return valid[0]
+
+        def _score(det: HandDetection) -> float:
+            score = det.confidence
+            if active_pose_fn is not None:
+                score += active_pose_fn(det)
+            if preferred_wrist is not None and len(det.landmarks) > WRIST:
+                dist = math.hypot(
+                    det.landmarks[WRIST].x - preferred_wrist[0],
+                    det.landmarks[WRIST].y - preferred_wrist[1],
+                )
+                if dist < 0.25:
+                    score += 1.5 * (1.0 - dist / 0.25)
+            return score
+
+        return max(valid, key=_score)
 
     @staticmethod
     def draw_landmarks(

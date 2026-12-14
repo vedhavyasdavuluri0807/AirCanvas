@@ -12,7 +12,34 @@ AirCanvas (`v0.1.3`) is an open-source, fully offline desktop application that l
 - **Chronological Async Inference Queue (`AsyncVisionPipeline`):** Drains completed valid inference snapshots in strict capture order using real monotonic timestamps, ensuring intermediate fingertip coordinates are processed once each without feeding duplicate points to the smoother.
 - **Continuous Fast-Curve Strokes (`DrawingEngine`):** Zero-lag Hermite curve subdivision smooths fast arcs/circles while keeping sharp zigzag corners crisp and never bridging tracking-loss gaps.
 - **Tuned MediaPipe Tracking & Motion Blur Handling:** Tuned confidence thresholds (`0.50 / 0.45 / 0.35`, and `0.42 / 0.38 / 0.28` in `fast_motion`), removed edge-smearing low-light Gaussian blur, added Laplacian blur telemetry, and added 60 → 30 FPS automatic camera negotiation.
+- **3D Tilt-Invariant Tracking & Multi-Hand Continuity (`HandTracker`):** Uses aspect-ratio-corrected 3D `(x, y, z)` landmark geometry so tilted or foreshortened fingers continue drawing cleanly, while active-pose priority and wrist-continuity locking prevent cursor jumping when two hands are visible.
+- **HD Emoji Gesture Reactions (`EmojiEffectsEngine`):** Two-hand hearts, one-hand finger hearts, and expressive hand gestures spawn supersampled 3D-shaded floating emoji reactions rendered smoothly over the live preview without modifying your artwork.
 - **New `fast_motion` Preset & Separate `REN` / `TRK` FPS HUD:** Added `--preset fast_motion` (plus `P` key cycling) and debug counters (`Rej`, `Loss`, `Stale`, `Skip`, `Inf#`).
+
+---
+
+## Supported Hand Gestures
+
+### Drawing & Canvas Controls
+
+| Gesture | Hand Pose | Action |
+| --- | --- | --- |
+| `DRAW` | Index finger raised (straight or tilted) | Draw smoothly with active brush or eraser |
+| `SELECT` | Index + middle fingers raised | Move cursor without drawing; hover top toolbar to pick colors/tools |
+| `PAUSE` | Closed fist | Stop active stroke cleanly |
+| `CLEAR HOLD` | Open palm held for 3 seconds | Clear the drawing canvas (undoable with `Z`) |
+
+### Expressive Emoji Reactions
+
+| Gesture | Hand Pose | Floating HD Emojis |
+| --- | --- | --- |
+| `HEART` | Two-hand heart (hands arched together) or one-hand finger heart (thumb & index crossed/pinched) | Red & pink 3D hearts + sparkles |
+| `THUMBS UP` | Thumb raised upward (other fingers folded) | Thumbs-up + stars + sparkles |
+| `LOVE` | Thumb + index + pinky extended (I Love You) | Pink & red hearts + sparkles |
+| `ROCK` | Index + pinky extended | Fire + stars + sparkles |
+| `PARTY` | Thumb + pinky extended (Shaka) | Party popper + confetti + stars |
+| `OK` | Thumb & index pinched with middle, ring, pinky extended | Emerald check + sparkles + stars |
+| `MIDDLE FINGER` | Middle finger raised (other fingers folded) | Middle-finger + fire emojis |
 
 ## Highlights from v0.1.2 (Preserved)
 
@@ -38,8 +65,9 @@ AirCanvas/
 │   ├── benchmark.py        # Benchmark runner + JSON/CSV report exporters
 │   ├── camera.py           # Cross-platform webcam capture & FPS counter
 │   ├── drawing_engine.py   # Cached dirty-ROI BGRA canvas, tile undo/redo, PNG export
+│   ├── effects.py          # HD 3D-shaded emoji sprite generator & SIMD particle system
 │   ├── gesture_engine.py   # Gesture classification, hysteresis, 3s clear-hold
-│   ├── hand_tracker.py     # MediaPipe HandLandmarker wrapper & geometric fingers
+│   ├── hand_tracker.py     # MediaPipe HandLandmarker wrapper, 3D tilt & heart detection
 │   ├── pipeline.py         # Async capture/inference workers & latest-frame buffer
 │   ├── preprocessing.py    # Adaptive low-light inference preprocessor
 │   ├── presets.py          # Quality presets & AutoPresetController

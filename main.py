@@ -6,6 +6,7 @@ Offline real-time air-drawing desktop application powered by OpenCV and MediaPip
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -17,8 +18,24 @@ import numpy as np
 
 from core.camera import FPSCounter, WebcamCapture
 from core.drawing_engine import DrawingEngine
-from core.gesture_engine import Gesture, GestureEngine, GestureState
-from core.hand_tracker import HandDetection, HandTracker
+from core.effects import EmojiEffectsEngine
+from core.gesture_engine import (
+    REACTION_GESTURES,
+    Gesture,
+    GestureEngine,
+    GestureState,
+    classify_hand_pose,
+)
+from core.hand_tracker import (
+    INDEX_TIP,
+    MIDDLE_MCP,
+    THUMB_TIP,
+    WRIST,
+    HandDetection,
+    HandTracker,
+    detect_single_hand_pose_override,
+    detect_two_hand_heart,
+)
 from core.pipeline import AsyncVisionPipeline, InferenceSnapshot
 from core.preprocessing import AdaptivePreprocessor
 from core.presets import AutoPresetController, QualityPreset
@@ -276,6 +293,13 @@ def _draw_status_hud(
         Gesture.SELECT: (0, 220, 255),
         Gesture.PAUSE: (80, 165, 255),
         Gesture.CLEAR_HOLD: (80, 95, 255),
+        Gesture.HEART: (145, 85, 255),
+        Gesture.THUMBS_UP: (55, 205, 255),
+        Gesture.LOVE: (195, 90, 255),
+        Gesture.ROCK: (45, 130, 255),
+        Gesture.PARTY: (85, 225, 240),
+        Gesture.OK: (110, 225, 110),
+        Gesture.MIDDLE_FINGER: (60, 145, 255),
         Gesture.NONE: (130, 135, 150),
         Gesture.IDLE: (170, 175, 190),
     }
@@ -414,6 +438,10 @@ def _draw_cursor(
     elif gesture_state.active_gesture == Gesture.SELECT:
         cv2.circle(frame, (cx, cy), 13, (0, 225, 255), 2, cv2.LINE_AA)
         cv2.circle(frame, (cx, cy), 4, (255, 255, 255), -1, cv2.LINE_AA)
+    elif gesture_state.is_reaction:
+        accent = (155, 85, 255) if gesture_state.active_gesture in (Gesture.HEART, Gesture.LOVE) else (60, 215, 255)
+        cv2.circle(frame, (cx, cy), 14, accent, 2, cv2.LINE_AA)
+        cv2.circle(frame, (cx, cy), 5, (255, 255, 255), -1, cv2.LINE_AA)
     else:
         cv2.circle(frame, (cx, cy), 8, (180, 185, 195), 1, cv2.LINE_AA)
 
@@ -446,7 +474,7 @@ class AirCanvasApp:
         )
         self.tracker = HandTracker(
             model_path=model_path,
-            num_hands=1,
+            num_hands=2,
             min_detection_confidence=cfg.min_detection_confidence,
             min_presence_confidence=cfg.min_presence_confidence,
             min_tracking_confidence=cfg.min_tracking_confidence,
@@ -475,6 +503,7 @@ class AirCanvasApp:
             curve_interpolation=cfg.curve_interpolation,
         )
         self.toolbar = ToolbarUI(width=width, engine=self.drawing_engine)
+        self.effects = EmojiEffectsEngine()
         self.export_dir = Path(export_dir)
         self.async_mode = async_mode
         self.debug_mode = debug
@@ -483,6 +512,9 @@ class AirCanvasApp:
         self.show_landmarks = True
         self._toast_text = ""
         self._toast_until = 0.0
+        self._heart_overlay_center: tuple[int, int] | None = None
+        self._effects_now: float | None = None
+        self._last_primary_wrist: tuple[float, float] | None = None
 
         self._render_fps_counter = FPSCounter()
         self._display_buf = np.empty((height, width, 3), dtype=np.uint8)
@@ -530,6 +562,61 @@ class AirCanvasApp:
         self._set_toast(f"Saved: {path.as_posix()}", duration=2.5)
         return path
 
+    @staticmethod
+    def _reaction_origin(
+        primary: HandDetection,
+        gesture: Gesture,
+        cursor_pos: tuple[int, int],
+        canvas_w: int,
+        canvas_h: int,
+        two_hand_center: tuple[int, int] | None,
+    ) -> tuple[int, int]:
+        if two_hand_center is not None:
+            return two_hand_center
+        if gesture in (Gesture.HEART, Gesture.OK):
+            nx = 0.5 * (primary.landmarks[THUMB_TIP].x + primary.landmarks[INDEX_TIP].x)
+            ny = 0.5 * (primary.landmarks[THUMB_TIP].y + primary.landmarks[INDEX_TIP].y)
+        elif gesture == Gesture.THUMBS_UP:
+            nx, ny = primary.landmarks[THUMB_TIP].x, primary.landmarks[THUMB_TIP].y
+        elif gesture in (Gesture.LOVE, Gesture.ROCK, Gesture.PARTY, Gesture.MIDDLE_FINGER):
+            nx, ny = primary.landmarks[MIDDLE_MCP].x, primary.landmarks[MIDDLE_MCP].y
+        else:
+            return cursor_pos
+        px, py = map_normalized_to_canvas(nx, ny, canvas_w, canvas_h)
+        return (
+            int(min(max(round(px), 0), canvas_w - 1)),
+            int(min(max(round(py), 0), canvas_h - 1)),
+        )
+
+    def _select_primary_with_continuity(
+        self,
+        detections: Sequence[HandDetection],
+        aspect_ratio: float,
+    ) -> HandDetection | None:
+        def _pose_priority(det: HandDetection) -> float:
+            pose_tag = detect_single_hand_pose_override(
+                det.landmarks,
+                det.finger_states,
+                aspect_ratio=aspect_ratio,
+            )
+            gesture = (
+                Gesture[pose_tag]
+                if pose_tag is not None
+                else classify_hand_pose(det.finger_states)
+            )
+            if gesture in (Gesture.DRAW, Gesture.SELECT):
+                return 2.0
+            if gesture in REACTION_GESTURES or gesture == Gesture.CLEAR_HOLD:
+                return 1.2
+            return 0.0
+
+        return self.tracker.select_primary_hand(
+            detections,
+            min_confidence=0.0,
+            preferred_wrist=self._last_primary_wrist,
+            active_pose_fn=_pose_priority,
+        )
+
     def _consume_inference_sample(
         self,
         detections: Sequence[HandDetection],
@@ -539,7 +626,9 @@ class AirCanvasApp:
     ) -> tuple[HandDetection | None, tuple[int, int] | None, GestureState]:
         """Process one genuine chronological inference sample through smoothing, gestures, and drawing."""
         self.debug_counters.processed_inferences += 1
-        primary = self.tracker.select_primary_hand(detections, min_confidence=0.0)
+        self._effects_now = timestamp
+        aspect_ratio = canvas_w / max(canvas_h, 1)
+        primary = self._select_primary_with_continuity(detections, aspect_ratio=aspect_ratio)
 
         if primary is None:
             if self._had_hand:
@@ -548,9 +637,27 @@ class AirCanvasApp:
             self.smoother.reset()
             gesture_state = self.gesture_engine.update(None, timestamp=timestamp)
             self.drawing_engine.end_stroke()
+            self._heart_overlay_center = None
+            self._last_primary_wrist = None
+            self.effects.reset_gesture_streak()
             self._last_cursor_pos = None
             self._last_gesture_state = gesture_state
             return None, None, gesture_state
+
+        wrist_lm = primary.landmarks[WRIST]
+        if (
+            len(detections) > 1
+            and self._last_primary_wrist is not None
+            and math.hypot(
+                wrist_lm.x - self._last_primary_wrist[0],
+                wrist_lm.y - self._last_primary_wrist[1],
+            )
+            > 0.25
+        ):
+            self.smoother.reset()
+            self.drawing_engine.end_stroke()
+            self.gesture_engine.reset()
+        self._last_primary_wrist = (wrist_lm.x, wrist_lm.y)
 
         self._had_hand = True
         raw_x, raw_y = map_normalized_to_canvas(
@@ -577,7 +684,31 @@ class AirCanvasApp:
             int(min(max(round(sx), 0), canvas_w - 1)),
             int(min(max(round(sy), 0), canvas_h - 1)),
         )
-        gesture_state = self.gesture_engine.update(primary.finger_states, timestamp=timestamp)
+
+        two_hand_heart, heart_norm = detect_two_hand_heart(detections, aspect_ratio=aspect_ratio)
+        two_hand_center: tuple[int, int] | None = None
+        if two_hand_heart and heart_norm is not None:
+            hx, hy = map_normalized_to_canvas(heart_norm[0], heart_norm[1], canvas_w, canvas_h)
+            two_hand_center = (
+                int(min(max(round(hx), 0), canvas_w - 1)),
+                int(min(max(round(hy), 0), canvas_h - 1)),
+            )
+            self._heart_overlay_center = two_hand_center
+            gesture_override: Gesture | None = Gesture.HEART
+        else:
+            self._heart_overlay_center = None
+            pose_tag = detect_single_hand_pose_override(
+                primary.landmarks,
+                primary.finger_states,
+                aspect_ratio=aspect_ratio,
+            )
+            gesture_override = Gesture[pose_tag] if pose_tag is not None else None
+
+        gesture_state = self.gesture_engine.update(
+            primary.finger_states,
+            timestamp=timestamp,
+            gesture_override=gesture_override,
+        )
 
         in_toolbar = cursor_pos[1] <= ToolbarUI.HEIGHT
         if gesture_state.should_clear:
@@ -604,6 +735,19 @@ class AirCanvasApp:
                 self.drawing_engine.continue_stroke(cursor_pos[0], cursor_pos[1])
         else:
             self.drawing_engine.end_stroke()
+
+        if gesture_state.active_gesture in REACTION_GESTURES:
+            origin = self._reaction_origin(
+                primary,
+                gesture_state.active_gesture,
+                cursor_pos,
+                canvas_w,
+                canvas_h,
+                two_hand_center,
+            )
+            self.effects.emit_for_gesture(gesture_state.active_gesture, origin, now=timestamp)
+        else:
+            self.effects.reset_gesture_streak()
 
         self._last_cursor_pos = cursor_pos
         self._last_gesture_state = gesture_state
@@ -643,6 +787,13 @@ class AirCanvasApp:
                 )
 
         _draw_cursor(composited, cursor_pos, gesture_state, self.drawing_engine)
+        if self._heart_overlay_center is not None and tracking_status != "STALE" and not cfg.minimal_overlays:
+            cv2.circle(composited, self._heart_overlay_center, 22, (165, 95, 255), 2, cv2.LINE_AA)
+        self.effects.update_and_render(
+            composited,
+            now=self._effects_now,
+            minimal=cfg.minimal_overlays,
+        )
         self.toolbar.render(
             composited,
             self.drawing_engine,
@@ -771,13 +922,22 @@ class AirCanvasApp:
             self.smoother.reset()
             self._last_gesture_state = self.gesture_engine.update(None)
             self.drawing_engine.end_stroke()
+            self._heart_overlay_center = None
+            self._last_primary_wrist = None
+            self.effects.reset_gesture_streak()
+            self._effects_now = time.monotonic()
             self._last_cursor_pos = None
             tracking_status = "STALE"
         elif latest_snapshot is not None:
             detections = latest_snapshot.detections
-            primary = self.tracker.select_primary_hand(detections, min_confidence=0.0)
+            primary = self._select_primary_with_continuity(
+                detections,
+                aspect_ratio=w / max(h, 1),
+            )
+            self._effects_now = time.monotonic()
             tracking_status = "TRACKING" if primary is not None else "NO HAND"
         else:
+            self._effects_now = time.monotonic()
             tracking_status = "NO HAND"
 
         return self._render_composite(

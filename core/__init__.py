@@ -2,7 +2,8 @@
 
 from core.camera import FPSCounter, WebcamCapture, default_camera_backend
 from core.drawing_engine import ColorOption, DrawingEngine
-from core.gesture_engine import Gesture, GestureEngine, GestureState
+from core.effects import EmojiEffectsEngine
+from core.gesture_engine import REACTION_GESTURES, Gesture, GestureEngine, GestureState
 from core.hand_tracker import FingerStates, HandDetection, HandTracker, Landmark
 from core.pipeline import AsyncVisionPipeline, InferenceSnapshot, LatestFrameSlot
 from core.preprocessing import AdaptivePreprocessor, PreprocessResult
@@ -21,6 +22,7 @@ __all__ = [
     "ColorOption",
     "DrawingEngine",
     "EMASmoother2D",
+    "EmojiEffectsEngine",
     "FPSCounter",
     "FingerStates",
     "Gesture",
@@ -35,6 +37,7 @@ __all__ = [
     "PreprocessResult",
     "PresetConfig",
     "QualityPreset",
+    "REACTION_GESTURES",
     "WebcamCapture",
     "default_camera_backend",
     "map_normalized_to_canvas",
