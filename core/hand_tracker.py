@@ -105,33 +105,45 @@ class HandDetection:
     geometry_consistent: bool = True
 
 
-def _dist2d(a: Landmark, b: Landmark) -> float:
-    return math.hypot(a.x - b.x, a.y - b.y)
+def _to_isotropic(landmarks: Sequence[Landmark], aspect_ratio: float = 1.0) -> tuple[Landmark, ...]:
+    """Convert normalized (x, y, z) landmarks to isotropic width-normalized 3D coordinates."""
+    if abs(aspect_ratio - 1.0) < 1e-6 or aspect_ratio <= 1e-6:
+        return tuple(landmarks)
+    inv_aspect = 1.0 / aspect_ratio
+    return tuple(Landmark(x=lm.x, y=lm.y * inv_aspect, z=lm.z) for lm in landmarks)
 
 
-def _segment_cos(a: Landmark, b: Landmark, c: Landmark) -> float:
-    """Cosine of angle between vectors (b - a) and (c - b)."""
-    v1x, v1y = b.x - a.x, b.y - a.y
-    v2x, v2y = c.x - b.x, c.y - b.y
-    n1 = math.hypot(v1x, v1y)
-    n2 = math.hypot(v2x, v2y)
+def _dist3d(a: Landmark, b: Landmark) -> float:
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+
+
+def _segment_cos3d(a: Landmark, b: Landmark, c: Landmark) -> float:
+    """Cosine of angle between 3D vectors (b - a) and (c - b)."""
+    v1x, v1y, v1z = b.x - a.x, b.y - a.y, b.z - a.z
+    v2x, v2y, v2z = c.x - b.x, c.y - b.y, c.z - b.z
+    n1 = math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z)
+    n2 = math.sqrt(v2x * v2x + v2y * v2y + v2z * v2z)
     if n1 < 1e-6 or n2 < 1e-6:
         return 0.0
-    return (v1x * v2x + v1y * v2y) / (n1 * n2)
+    return (v1x * v2x + v1y * v2y + v1z * v2z) / (n1 * n2)
 
 
-def compute_hand_size_and_consistency(landmarks: Sequence[Landmark]) -> tuple[float, bool]:
-    """Compute normalized palm scale and verify anatomical landmark consistency."""
+def compute_hand_size_and_consistency(
+    landmarks: Sequence[Landmark],
+    aspect_ratio: float = 1.0,
+) -> tuple[float, bool]:
+    """Compute isotropic 3D palm scale and verify anatomical landmark consistency."""
     if len(landmarks) < 21:
         return 0.0, False
+    iso = _to_isotropic(landmarks, aspect_ratio)
     palm_scale = max(
-        _dist2d(landmarks[WRIST], landmarks[MIDDLE_MCP]),
-        _dist2d(landmarks[INDEX_MCP], landmarks[PINKY_MCP]),
+        _dist3d(iso[WRIST], iso[MIDDLE_MCP]),
+        _dist3d(iso[INDEX_MCP], iso[PINKY_MCP]),
     )
     if not (0.015 <= palm_scale <= 0.85):
         return palm_scale, False
 
-    index_span = _dist2d(landmarks[INDEX_MCP], landmarks[INDEX_TIP])
+    index_span = _dist3d(iso[INDEX_MCP], iso[INDEX_TIP])
     ratio = index_span / max(palm_scale, 1e-5)
     consistent = 0.20 <= ratio <= 2.60
     return palm_scale, consistent
@@ -145,35 +157,40 @@ def _is_finger_extended(
     tip_idx: int,
     palm_scale: float,
 ) -> bool:
-    """Classify non-thumb extension using orientation-invariant distances and joint angles."""
+    """Classify non-thumb extension using 3D tilt-invariant distances and joint angles."""
     wrist = landmarks[WRIST]
     mcp = landmarks[mcp_idx]
     pip = landmarks[pip_idx]
     dip = landmarks[dip_idx]
     tip = landmarks[tip_idx]
 
-    dist_tip_wrist = _dist2d(tip, wrist)
-    dist_pip_wrist = _dist2d(pip, wrist)
-    dist_dip_wrist = _dist2d(dip, wrist)
-    dist_tip_mcp = _dist2d(tip, mcp)
-    dist_pip_mcp = _dist2d(pip, mcp)
+    dist_tip_wrist = _dist3d(tip, wrist)
+    dist_pip_wrist = _dist3d(pip, wrist)
+    dist_dip_wrist = _dist3d(dip, wrist)
+    dist_tip_mcp = _dist3d(tip, mcp)
+    dist_pip_mcp = _dist3d(pip, mcp)
+    dist_dip_mcp = _dist3d(dip, mcp)
 
+    # Measure extension outward from MCP so forward/sideways/downward finger tilt
+    # remains valid, while rejecting fingers folded flat onto the palm toward the wrist.
     radial_extended = (
-        dist_tip_wrist > dist_pip_wrist * 1.07
-        and dist_tip_wrist > dist_dip_wrist * 1.005
-        and dist_tip_mcp > dist_pip_mcp * 1.12
-        and (dist_tip_mcp / palm_scale) > 0.32
+        dist_tip_mcp > dist_pip_mcp * 1.15
+        and dist_tip_mcp > dist_dip_mcp * 1.005
+        and (dist_tip_mcp / palm_scale) > 0.24
+        and dist_tip_wrist > dist_pip_wrist * 0.92
+        and dist_tip_wrist > dist_dip_wrist * 0.92
     )
     if not radial_extended:
         return False
 
-    cos_proximal = _segment_cos(mcp, pip, tip)
-    cos_distal = _segment_cos(pip, dip, tip)
-    return cos_proximal > 0.22 and cos_distal > 0.15
+    cos_proximal = _segment_cos3d(mcp, pip, tip)
+    cos_distal = _segment_cos3d(pip, dip, tip)
+    cos_mcp_tilt = _segment_cos3d(wrist, mcp, tip)
+    return cos_proximal > 0.22 and cos_distal > 0.15 and cos_mcp_tilt > -0.68
 
 
 def _is_thumb_extended(landmarks: Sequence[Landmark], palm_scale: float) -> bool:
-    """Classify thumb extension using mirror-invariant palm ratios and joint alignment."""
+    """Classify thumb extension using mirror-invariant 3D palm ratios and joint alignment."""
     cmc = landmarks[THUMB_CMC]
     mcp = landmarks[THUMB_MCP]
     ip = landmarks[THUMB_IP]
@@ -181,11 +198,11 @@ def _is_thumb_extended(landmarks: Sequence[Landmark], palm_scale: float) -> bool
     index_mcp = landmarks[INDEX_MCP]
     pinky_mcp = landmarks[PINKY_MCP]
 
-    tip_to_pinky = _dist2d(tip, pinky_mcp)
-    mcp_to_pinky = _dist2d(mcp, pinky_mcp)
-    ip_to_pinky = _dist2d(ip, pinky_mcp)
-    tip_to_index = _dist2d(tip, index_mcp)
-    ip_to_index = _dist2d(ip, index_mcp)
+    tip_to_pinky = _dist3d(tip, pinky_mcp)
+    mcp_to_pinky = _dist3d(mcp, pinky_mcp)
+    ip_to_pinky = _dist3d(ip, pinky_mcp)
+    tip_to_index = _dist3d(tip, index_mcp)
+    ip_to_index = _dist3d(ip, index_mcp)
 
     away_from_palm = (
         tip_to_pinky > mcp_to_pinky * 1.12
@@ -196,26 +213,28 @@ def _is_thumb_extended(landmarks: Sequence[Landmark], palm_scale: float) -> bool
     if not away_from_palm:
         return False
 
-    return _segment_cos(cmc, mcp, tip) > 0.20 and _segment_cos(mcp, ip, tip) > 0.20
+    return _segment_cos3d(cmc, mcp, tip) > 0.20 and _segment_cos3d(mcp, ip, tip) > 0.20
 
 
 def detect_finger_states(
     landmarks: Sequence[Landmark],
     handedness: str = "Right",
+    aspect_ratio: float = 1.0,
 ) -> FingerStates:
     """Classify all five fingers as extended (True) or folded (False)."""
     if len(landmarks) < 21:
         raise ValueError(f"Expected 21 hand landmarks, got {len(landmarks)}.")
 
     _ = handedness
+    iso = _to_isotropic(landmarks, aspect_ratio)
     palm_scale = max(
-        _dist2d(landmarks[WRIST], landmarks[MIDDLE_MCP]),
-        _dist2d(landmarks[INDEX_MCP], landmarks[PINKY_MCP]),
+        _dist3d(iso[WRIST], iso[MIDDLE_MCP]),
+        _dist3d(iso[INDEX_MCP], iso[PINKY_MCP]),
         1e-5,
     )
-    thumb = _is_thumb_extended(landmarks, palm_scale)
+    thumb = _is_thumb_extended(iso, palm_scale)
     states = {
-        name: _is_finger_extended(landmarks, mcp, pip, dip, tip, palm_scale)
+        name: _is_finger_extended(iso, mcp, pip, dip, tip, palm_scale)
         for name, mcp, pip, dip, tip in _FINGER_INDICES
     }
     return FingerStates(
@@ -294,6 +313,7 @@ class HandTracker:
             return []
 
         height, width = frame_bgr.shape[:2]
+        aspect_ratio = width / max(height, 1)
         rgb_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
 
@@ -333,8 +353,15 @@ class HandTracker:
                 )
                 for lm in landmarks
             )
-            finger_states = detect_finger_states(landmarks, handedness=handedness)
-            hand_size, consistent = compute_hand_size_and_consistency(landmarks)
+            finger_states = detect_finger_states(
+                landmarks,
+                handedness=handedness,
+                aspect_ratio=aspect_ratio,
+            )
+            hand_size, consistent = compute_hand_size_and_consistency(
+                landmarks,
+                aspect_ratio=aspect_ratio,
+            )
             detections.append(
                 HandDetection(
                     handedness=handedness,
